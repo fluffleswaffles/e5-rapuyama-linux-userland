@@ -793,7 +793,7 @@ static void launch_selected(void)
 }
 
 /* ================================================================== edit an app */
-enum { K_TEXT, K_FILE, K_PNG, K_DIR, K_ENV };
+enum { K_TEXT, K_FILE, K_PNG, K_DIR, K_ENV, K_PARAMS };
 typedef struct {
 	ui_col_t col;
 	struct link l;
@@ -843,6 +843,73 @@ static int env_ok(const char *s)
 	return !q;
 }
 
+/* the environment is one line in the .lnk file ("NAME=value NAME2='a b'"); the editor shows one
+ * word per line. Spaces inside quotes stay. */
+static void env_to_lines(const char *s, char *out, size_t n)
+{
+	size_t o = 0;
+	int q = 0, pending = 0;
+	for (; *s && o + 2 < n; s++) {
+		if (q) {
+			out[o++] = *s;
+			if (*s == q) q = 0;
+			continue;
+		}
+		if (*s == ' ' || *s == '\t') { pending = 1; continue; }
+		if (pending && o) out[o++] = '\n';
+		pending = 0;
+		if (*s == '\'' || *s == '"') q = *s;
+		out[o++] = *s;
+	}
+	out[o] = 0;
+}
+
+static void lines_to_env(const char *s, char *out, size_t n)
+{
+	size_t o = 0;
+	int q = 0, pending = 0;
+	for (; *s && o + 2 < n; s++) {
+		char c = (*s == '\n' || *s == '\r' || *s == '\t') ? ' ' : *s;
+		if (q) {
+			out[o++] = c;
+			if (c == q) q = 0;
+			continue;
+		}
+		if (c == ' ') { pending = 1; continue; }
+		if (pending && o) out[o++] = ' ';
+		pending = 0;
+		if (c == '\'' || c == '"') q = c;
+		out[o++] = c;
+	}
+	out[o] = 0;
+}
+
+static void form_value(const char *v, void *ud);
+
+/* parameters: typed over several lines, stored as one line (a line break becomes a space) */
+static void form_params_value(const char *v, void *ud)
+{
+	char one[400];
+	size_t i, n = 0;
+	int sp = 1;
+	for (i = 0; v[i] && n + 1 < sizeof one; i++) {
+		char c = v[i] == '\n' || v[i] == '\r' || v[i] == '\t' ? ' ' : v[i];
+		if (c == ' ' && sp) continue;               /* no doubled or leading spaces */
+		sp = c == ' ';
+		one[n++] = c;
+	}
+	while (n && one[n - 1] == ' ') n--;
+	one[n] = 0;
+	form_value(one, ud);
+}
+
+static void form_env_value(const char *v, void *ud)
+{
+	char one[400];
+	lines_to_env(v, one, sizeof one);
+	form_value(one, ud);
+}
+
 static void form_value(const char *v, void *ud)
 {
 	form_t *f = ud;
@@ -865,7 +932,15 @@ static void form_key(ui_modal_t *m, uint32_t k)
 		const char *cur_v = f->r[s].buf;
 		switch (f->r[s].kind) {
 		case K_TEXT: ui_edit(f->r[s].label, "Empty = none", cur_v, 0, 1, form_value, f); break;
-		case K_ENV: ui_edit(f->r[s].label, "NAME=value NAME2=value (empty = none)", cur_v, 0, 1, form_value, f); break;
+		case K_ENV: {
+			char lines[400];
+			env_to_lines(cur_v, lines, sizeof lines);
+			ui_edit_ml(f->r[s].label, "One NAME=value per line (empty = none)", lines, 1, form_env_value, f);
+			break;
+		}
+		case K_PARAMS:
+			ui_edit_ml(f->r[s].label, "Line breaks become spaces (empty = none)", cur_v, 1, form_params_value, f);
+			break;
 		case K_FILE: ui_pick(f->r[s].label, cur_v[0] ? cur_v : NULL, NULL, 0, form_value, f); break;
 		case K_PNG: ui_pick(f->r[s].label, cur_v[0] && cur_v[0] == '/' ? cur_v : NULL, "png", 0, form_value, f); break;
 		case K_DIR: ui_pick(f->r[s].label, cur_v[0] ? cur_v : NULL, NULL, 1, form_value, f); break;
@@ -900,7 +975,7 @@ static void edit_app(void)
 	ROW(0, "Title", title, K_TEXT);
 	ROW(1, "Description", desc, K_TEXT);
 	ROW(2, "Executable", exec, K_FILE);
-	ROW(3, "Parameters", params, K_TEXT);
+	ROW(3, "Parameters", params, K_PARAMS);
 	ROW(4, "Environment", env, K_ENV);
 	ROW(5, "Icon", icon, K_PNG);
 	ROW(6, "Selector dir", seldir, K_DIR);
@@ -1159,7 +1234,7 @@ static void size_menu(void)
 
 /* ---------------------------------------------------------------- system settings */
 enum { R_BRIGHT, R_KEYS, R_BLANK, R_DATE, R_TIME, R_SYNC, R_RTC, R_BAT, R_USB, R_CPU, R_MEM, R_KERN, R_UP, R_N };
-static const char *const sys_labels[R_N] = { "Brightness", "Keyboard light", "Screen off", "Date", "Time", "Clock sync", "Clock saved", "Battery",
+static const char *const sys_labels[R_N] = { "Brightness", "Keypad light", "Screen off", "Date", "Time", "Clock sync", "Clock saved", "Battery",
                                              "USB", "CPU", "Memory", "Kernel", "Uptime" };
 typedef struct { ui_col_t col; } sysp_t;
 static sysp_t *sys_page;                 /* the open settings page, NULL when closed */
@@ -1298,7 +1373,7 @@ static void sys_value(int row, int sel, char *out, size_t n)
 	case R_DATE: snprintf(out, n, "%04d-%02d-%02d", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday); break;
 	case R_TIME: snprintf(out, n, "%02d:%02d", tm.tm_hour, tm.tm_min); break;
 	case R_SYNC: {
-		static const char *const txt[] = { "ENTER: from internet", "syncing...", "done", "failed (online?)", "ntpd not found" };
+		static const char *const txt[] = { "Sync now", "syncing...", "done", "failed (online?)", "ntpd not found" };
 		snprintf(out, n, "%s", txt[ntp_state]);
 		break;
 	}
@@ -1322,8 +1397,8 @@ static void sys_draw(sysp_t *p)
 		int sel = i == p->col.sel;
 		lv_obj_t *r = ui_col_row(&p->col, i, ui.w - 16, sel, 0);
 		sys_value(i, sel, v, sizeof v);
-		ui_label(r, sys_labels[i], ui.f_text, sel ? ui.seltext : ui.text, 10, (p->col.rh - 2 - ui_lh(ui.f_text)) / 2, 110, LV_TEXT_ALIGN_LEFT);
-		ui_label(r, v, ui.f_small, sel ? ui.seltext : (i < R_RTC ? ui.warn : ui.dim), 124, (p->col.rh - 2 - ui_lh(ui.f_small)) / 2, ui.w - 16 - 124 - 10, LV_TEXT_ALIGN_RIGHT);
+		ui_label(r, sys_labels[i], ui.f_text, sel ? ui.seltext : ui.text, 10, (p->col.rh - 2 - ui_lh(ui.f_text)) / 2, 120, LV_TEXT_ALIGN_LEFT);
+		ui_label(r, v, ui.f_small, sel ? ui.seltext : (i < R_RTC ? ui.warn : ui.dim), 134, (p->col.rh - 2 - ui_lh(ui.f_small)) / 2, ui.w - 16 - 134 - 10, LV_TEXT_ALIGN_RIGHT);
 	}
 	ui_col_scroll(&p->col);
 }

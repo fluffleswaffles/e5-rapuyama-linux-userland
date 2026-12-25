@@ -1,7 +1,8 @@
 #!/bin/sh
 # Stage the card folder: data/sdcard/e5linux-userland plus the built programs.
 #   scripts/make-sdcard.sh        -> out/e5linux-userland/ and out/e5linux-userland.zip
-# Build first: make TARGET=e5, and "make third_party" for yaft, SuperTux, X-plore, Hextris.
+# Build first: make TARGET=e5, and "make third_party" for yaft, SuperTux, X-plore, Hextris;
+# "make alsa" for aplay/amixer/speaker-test and the ALSA config (before the SDL build).
 # env: HOST (arm-linux-gnueabi)   VERSION (git describe, else the date)
 set -eu
 
@@ -49,6 +50,8 @@ for a in $APPS; do
 	fi
 done
 echo "$VERSION" > "$CARD/system/VERSION"
+# ALSA tools and config (make alsa); a missing build only warns
+HOST=$HOST "$REPO/scripts/stage-alsa.sh" "$CARD"
 
 if command -v zip >/dev/null; then
 	( cd "$OUT" && zip -qr e5linux-userland.zip e5linux-userland )

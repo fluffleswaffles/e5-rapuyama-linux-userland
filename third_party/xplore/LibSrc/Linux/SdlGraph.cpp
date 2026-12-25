@@ -32,7 +32,8 @@ static bool g_quit = false;
 
                               //software text editor (TextEditLinux.cpp)
 bool LinuxTextEditKey(int vk, dword key_bits);   //true = key consumed by the active editor
-void LinuxTextEditTick();                        //cursor blinking
+void LinuxTextEditTick();                        //cursor blinking, Shift long-press timing
+void LinuxTextEditShiftEvent(int kind);          //0 = Shift up, 1 = Shift down, 2 = any other key down (clipboard bar)
 static bool g_keylog = false;
 static int g_key_menu = -1, g_key_sec = -1;
 
@@ -77,8 +78,9 @@ class IGraph_imp: public IGraph{
 
    C_application_base *app;
    SDL_Surface *screen;       //window / video surface (owned by SDL)
-   SDL_Surface *bb_surf;      //wraps 'backbuffer'
+   SDL_Surface *bb_surf;      //wraps 'backbuffer' (NULL when the app draws straight into the SDL surface)
    byte *backbuffer;
+   bool own_backbuffer;       //backbuffer was allocated here (else it is screen->pixels)
    int sx, sy;
    dword key_bits;            //currently pressed combination of keys (GKEY_*)
    bool mouse_down;
@@ -120,7 +122,13 @@ class IGraph_imp: public IGraph{
       Uint32 vflags = SDL_SWSURFACE;
       if(getenv("XPLORE_FULLSCREEN"))
          vflags |= SDL_FULLSCREEN;
-      screen = SDL_SetVideoMode(sx, sy, 32, vflags);
+                              //use the display's own depth when it is 16 or 32 bit: SDL then needs no
+                              //emulation layer (a 32-bit surface converted to a 16-bit framebuffer)
+      int want_bpp = 32;
+      const SDL_VideoInfo *vi = SDL_GetVideoInfo();
+      if(vi && vi->vfmt && (vi->vfmt->BitsPerPixel==16 || vi->vfmt->BitsPerPixel==32) && !getenv("XPLORE_NO_NATIVE_BPP"))
+         want_bpp = vi->vfmt->BitsPerPixel;
+      screen = SDL_SetVideoMode(sx, sy, want_bpp, vflags);
       if(!screen){
          fprintf(stderr, "SDL_SetVideoMode failed: %s\n", SDL_GetError());
          return false;
@@ -131,16 +139,36 @@ class IGraph_imp: public IGraph{
       SDL_EnableUNICODE(1);
       SDL_EnableKeyRepeat(400, 60);
 
-                              //back buffer: 32-bit if the app allows it, 16-bit 565 otherwise
-      const byte bpp = (flags&IG_SCREEN_ALLOW_32BIT) ? 32 : 16;
+                              //back buffer: the screen's depth when it is 16 or 32 bit (and 32 is allowed),
+                              //16-bit 565 otherwise
+      byte bpp = (flags&IG_SCREEN_ALLOW_32BIT) ? 32 : 16;
+      if(screen->format->BitsPerPixel==16)
+         bpp = 16;
       const_cast<S_pixelformat&>(app->GetPixelFormat()).Init(bpp);
       const S_pixelformat &pf = app->GetPixelFormat();
       app->_scrn_sx = sx;
       app->_scrn_sy = sy;
+                              //if the surface is system memory in exactly our format, draw into it directly:
+                              //no copy from a back buffer on every update, only the driver's copy to the screen
+      const SDL_PixelFormat *sf = screen->format;
+      const bool direct = screen->pixels && !(screen->flags&SDL_HWSURFACE) &&
+         sf->BitsPerPixel==pf.bits_per_pixel &&
+         sf->Rmask==pf.r_mask && sf->Gmask==pf.g_mask && sf->Bmask==pf.b_mask &&
+         (int)screen->pitch==sx*pf.bytes_per_pixel && !getenv("XPLORE_NO_DIRECT");
+      if(getenv("XPLORE_KEYLOG"))
+         fprintf(stderr, "screen: %dx%d %dbpp, %s, backbuffer %dbpp %s\n", sx, sy, sf->BitsPerPixel,
+            (screen->flags&SDL_HWSURFACE) ? "hw" : "sw", pf.bits_per_pixel, direct ? "= screen surface" : "copied");
+      if(direct){
+         screen_pitch = screen->pitch;
+         backbuffer = (byte*)screen->pixels;
+         own_backbuffer = false;
+         return true;
+      }
       screen_pitch = sx * pf.bytes_per_pixel;
       backbuffer = (byte*)calloc(screen_pitch, sy);
       if(!backbuffer)
          return false;
+      own_backbuffer = true;
       bb_surf = SDL_CreateRGBSurfaceFrom(backbuffer, sx, sy, pf.bits_per_pixel, screen_pitch, pf.r_mask, pf.g_mask, pf.b_mask, 0);
       if(!bb_surf)
          return false;
@@ -151,11 +179,12 @@ class IGraph_imp: public IGraph{
 // IGraph interface
 
    virtual void _UpdateScreen(const S_rect *rects = NULL, dword num_rects = 0) const{
-      if(!screen || !bb_surf)
+      if(!screen)
          return;
       SDL_Rect sr[16];
       if(!rects || !num_rects || num_rects>16){
-         SDL_BlitSurface(bb_surf, NULL, screen, NULL);
+         if(bb_surf)
+            SDL_BlitSurface(bb_surf, NULL, screen, NULL);
          SDL_UpdateRect(screen, 0, 0, 0, 0);
          return;
       }
@@ -167,8 +196,10 @@ class IGraph_imp: public IGraph{
             continue;
          sr[n].x = (Sint16)x0; sr[n].y = (Sint16)y0;
          sr[n].w = (Uint16)(x1-x0); sr[n].h = (Uint16)(y1-y0);
-         SDL_Rect dst = sr[n];
-         SDL_BlitSurface(bb_surf, &sr[n], screen, &dst);
+         if(bb_surf){
+            SDL_Rect dst = sr[n];
+            SDL_BlitSurface(bb_surf, &sr[n], screen, &dst);
+         }
          ++n;
       }
       if(n)
@@ -198,6 +229,12 @@ class IGraph_imp: public IGraph{
          }else
             key_down[sym] = false;
       }
+      if(sym==SDLK_LSHIFT || sym==SDLK_RSHIFT){
+         if(!repeat)
+            LinuxTextEditShiftEvent(down ? 1 : 0);
+      }else
+      if(down)
+         LinuxTextEditShiftEvent(2);
                               //user-configured softkey aliases (the E5 keypad doesn't send F1/F2)
       if(sym==g_key_menu) sym = SDLK_F1;
       else if(sym==g_key_sec) sym = SDLK_F2;
@@ -296,6 +333,7 @@ public:
       screen(NULL),
       bb_surf(NULL),
       backbuffer(NULL),
+      own_backbuffer(false),
       sx(0), sy(0),
       key_bits(0),
       mouse_down(false)
@@ -306,7 +344,7 @@ public:
 
    ~IGraph_imp(){
       if(bb_surf) SDL_FreeSurface(bb_surf);
-      free(backbuffer);
+      if(own_backbuffer) free(backbuffer);
       SDL_Quit();
    }
 

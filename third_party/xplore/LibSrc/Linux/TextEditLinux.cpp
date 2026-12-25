@@ -15,16 +15,80 @@
 #include "UserInterface/TextEditorCommon.h"
 
 //----------------------------
-// Clipboard: process-local (no system clipboard on this target).
+// Clipboard: the E5 clipboard shared by all programs (libclip.h: UTF-8 text in /tmp/e5-clip.bin).
+// The app's text is UTF-16 (16-bit wchar), converted here.
 
-static Cstr_w g_clipboard;
+#include <time.h>
+#include "libclip.h"
 
 void C_text_editor::ClipboardCopy(const wchar *text){
-   g_clipboard = text;
+   if(!text || !*text)
+      return;
+   size_t n = 0;
+   while(text[n]) ++n;
+   char *u = (char*)malloc(n*3 + 1);
+   if(!u)
+      return;
+   size_t o = 0;
+   for(size_t i=0; i<n; i++){
+      unsigned c = (word)text[i];
+      if(c>=0xd800 && c<0xdc00 && i+1<n && (word)text[i+1]>=0xdc00 && (word)text[i+1]<0xe000){
+         c = 0x10000 + ((c-0xd800)<<10) + ((word)text[++i]-0xdc00);
+      }
+      if(c<0x80)
+         u[o++] = char(c);
+      else if(c<0x800){
+         u[o++] = char(0xc0 | (c>>6));
+         u[o++] = char(0x80 | (c&0x3f));
+      }else if(c<0x10000){
+         u[o++] = char(0xe0 | (c>>12));
+         u[o++] = char(0x80 | ((c>>6)&0x3f));
+         u[o++] = char(0x80 | (c&0x3f));
+      }else{
+         u[o++] = char(0xf0 | (c>>18));
+         u[o++] = char(0x80 | ((c>>12)&0x3f));
+         u[o++] = char(0x80 | ((c>>6)&0x3f));
+         u[o++] = char(0x80 | (c&0x3f));
+      }
+   }
+   if(o)
+      clip_set(u, o);
+   free(u);
 }
 
 Cstr_w C_text_editor::ClipboardGet(){
-   return g_clipboard;
+   Cstr_w ret;
+   char *u = (char*)malloc(CLIP_MAX + 1);
+   wchar *w = (wchar*)malloc((CLIP_MAX + 1) * sizeof(wchar));
+   if(u && w){
+      const int n = clip_get(u, CLIP_MAX + 1);
+      size_t o = 0;
+      for(int i=0; i<n; ){
+         unsigned char b = (unsigned char)u[i];
+         unsigned c;
+         int extra;
+         if(b<0x80){ c = b; extra = 0; }
+         else if(b>=0xf0){ c = b&7; extra = 3; }
+         else if(b>=0xe0){ c = b&15; extra = 2; }
+         else if(b>=0xc0){ c = b&31; extra = 1; }
+         else{ ++i; continue; }                   //stray continuation byte
+         ++i;
+         while(extra-- && i<n && (u[i]&0xc0)==0x80)
+            c = (c<<6) | (unsigned char)(u[i++]&0x3f);
+         if(c>=0x10000){
+            c -= 0x10000;
+            w[o++] = wchar(0xd800 + (c>>10));
+            w[o++] = wchar(0xdc00 + (c&0x3ff));
+         }else
+            w[o++] = wchar(c);
+      }
+      w[o] = 0;
+      if(o)
+         ret = w;
+   }
+   free(u);
+   free(w);
+   return ret;
 }
 
 //----------------------------
@@ -32,6 +96,24 @@ Cstr_w C_text_editor::ClipboardGet(){
 class C_text_editor_linux: public C_text_editor_common{
 
    static C_text_editor_linux *active_this;
+                              //clipboard bar (Copy/Paste on the softkeys), opened by holding Shift
+   static bool bar_visible;
+   static bool shift_down, shift_dirty, shift_used;
+   static dword shift_t0;
+
+   static dword NowMs(){
+      timespec ts;
+      clock_gettime(CLOCK_MONOTONIC, &ts);
+      return dword(ts.tv_sec*1000 + ts.tv_nsec/1000000);
+   }
+   static void SetBar(bool on){
+      C_text_editor_linux *te = active_this;
+      if(bar_visible==on)
+         return;
+      bar_visible = on;
+      if(te)
+         te->TextEditNotify(true, false, false);      //redraws the softkey bar
+   }
 
 //----------------------------
 
@@ -154,8 +236,10 @@ public:
          active_this = this;
          ResetCursor();
       }else
-      if(active_this==this)
+      if(active_this==this){
          active_this = NULL;
+         bar_visible = false;
+      }
       C_text_editor_common::Activate(b);
    }
 
@@ -189,8 +273,47 @@ public:
 
    static void Tick(){
       C_text_editor_linux *te = active_this;
+      if(shift_down && !shift_dirty && !shift_used && te && NowMs()-shift_t0 >= 500){
+                              //long hold: toggle the bar; the release afterwards is not a tap
+         shift_used = true;
+         SetBar(!bar_visible);
+      }
       if(te && te->TickCursor())
          te->TextEditNotify(true, false, false);
+   }
+
+//----------------------------
+// Shift tracking: kind 0 = released, 1 = pressed, 2 = another key pressed.
+
+   static void ShiftEvent(int kind){
+      switch(kind){
+      case 1:
+         shift_down = true;
+         shift_dirty = shift_used = false;
+         shift_t0 = NowMs();
+         break;
+      case 2:
+         if(shift_down)
+            shift_dirty = true;           //Shift+key is a normal chord, not a tap/hold
+         break;
+      case 0:
+         if(shift_down && !shift_dirty && !shift_used && bar_visible)
+            SetBar(false);                //a plain tap hides the bar
+         shift_down = false;
+         break;
+      }
+   }
+
+//----------------------------
+// Softkey texts while the bar is shown for this editor.
+
+   static bool BarState(const C_text_editor &te, bool &copy_ok, bool &paste_ok){
+      C_text_editor_linux *a = active_this;
+      if(!bar_visible || !a || static_cast<const C_text_editor*>(a)!=&te)
+         return false;
+      copy_ok = !a->IsSecret();
+      paste_ok = a->CanPaste();
+      return true;
    }
 
 //----------------------------
@@ -201,6 +324,19 @@ public:
       C_text_editor_linux *te = active_this;
       if(!te)
          return false;
+      if(bar_visible){
+                              //the right softkey is Esc (K_BACK) on this keypad, F2 gives K_SOFT_SECONDARY
+         if(vk==K_SOFT_MENU && !te->IsSecret()){
+            te->Copy();
+            SetBar(false);
+            return true;
+         }
+         if((vk==K_SOFT_SECONDARY || vk==K_BACK) && te->CanPaste()){
+            te->Paste();
+            SetBar(false);
+            return true;
+         }
+      }
       if(key_bits&GKEY_ALT)
          return false;
       const bool shift = (key_bits&GKEY_SHIFT);
@@ -358,12 +494,16 @@ public:
 };
 
 C_text_editor_linux *C_text_editor_linux::active_this;
+bool C_text_editor_linux::bar_visible;
+bool C_text_editor_linux::shift_down, C_text_editor_linux::shift_dirty, C_text_editor_linux::shift_used;
+dword C_text_editor_linux::shift_t0;
 
 //----------------------------
 // Hooks used by the SDL backend (SdlGraph.cpp).
 
 bool LinuxTextEditKey(int vk, dword key_bits){ return C_text_editor_linux::HandleKey(vk, key_bits); }
 void LinuxTextEditTick(){ C_text_editor_linux::Tick(); }
+void LinuxTextEditShiftEvent(int kind){ C_text_editor_linux::ShiftEvent(kind); }
 
 //----------------------------
 
@@ -379,6 +519,11 @@ C_text_editor *C_application_ui::CreateTextEditorInternal(dword flags, int font_
 // Input-mode indicator (abc/123) is not drawn on this backend yet.
 
 void C_application_ui::DrawTextEditorState(const C_text_editor &te, dword &soft_button_menu_txt_id, dword &soft_button_secondary_txt_id, int ty){
+   bool copy_ok, paste_ok;
+   if(C_text_editor_linux::BarState(te, copy_ok, paste_ok)){
+      soft_button_menu_txt_id = copy_ok ? SPECIAL_TEXT_COPY : SPECIAL_TEXT_NULL;
+      soft_button_secondary_txt_id = paste_ok ? SPECIAL_TEXT_PASTE : SPECIAL_TEXT_NULL;
+   }
 }
 
 //----------------------------

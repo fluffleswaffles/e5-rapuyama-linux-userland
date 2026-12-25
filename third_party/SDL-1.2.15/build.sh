@@ -18,6 +18,8 @@ CFLAGS=${CFLAGS:--Os -march=armv6zk -mtune=arm1176jzf-s -mfpu=vfp -mfloat-abi=so
 die() { echo "error: $*" >&2; exit 1; }
 command -v "$HOST-gcc" >/dev/null || die "$HOST-gcc not found in PATH"
 [ -f "$SDL/configure" ] || die "no configure script in $SDL"
+# the ALSA audio backend links alsa-lib statically: scripts/build-alsa.sh first (same PREFIX)
+[ -f "$PREFIX/lib/libasound.a" ] || die "no $PREFIX/lib/libasound.a: run scripts/fetch-alsa.sh and scripts/build-alsa.sh first"
 
 # fresh copy every time
 rm -rf "$WORK"
@@ -36,7 +38,9 @@ done
 # exec bits get lost when sources pass through FAT32 or a zip
 chmod +x configure build-scripts/*
 
-CFLAGS="$CFLAGS" LDFLAGS="-static" \
+# libasound.a needs libm, libdl and libpthread (the static link tests of configure too)
+CFLAGS="$CFLAGS" CPPFLAGS="-I$PREFIX/include" LDFLAGS="-static -L$PREFIX/lib" \
+LIBS="-lm -ldl -lpthread" \
 ./configure --host="$HOST" \
 	--build="$(./build-scripts/config.guess)" \
 	--prefix="$PREFIX" --disable-shared --enable-static \
@@ -44,7 +48,9 @@ CFLAGS="$CFLAGS" LDFLAGS="-static" \
 	--without-x --disable-video-x11 --disable-video-opengl \
 	--disable-video-directfb --disable-video-svga --disable-video-aalib \
 	--disable-video-caca --disable-video-ps3 --disable-video-ps2gfx \
-	--disable-oss --disable-alsa --disable-esd --disable-pulseaudio \
+	--disable-oss --enable-alsa --disable-alsa-shared \
+	--with-alsa-prefix="$PREFIX/lib" --with-alsa-inc-prefix="$PREFIX/include" \
+	--disable-esd --disable-pulseaudio \
 	--disable-arts --disable-nas --disable-diskaudio \
 	--enable-joystick --disable-cdrom --disable-input-tslib --disable-assembly
 make -j"$JOBS"

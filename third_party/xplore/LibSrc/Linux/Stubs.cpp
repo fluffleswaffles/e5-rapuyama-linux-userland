@@ -61,9 +61,9 @@ C_internet_connection *CreateConnection(C_socket_notify*, const wchar*, int){ re
 C_socket *CreateSocket(C_internet_connection*, void*, bool, bool, const wchar*){ return NULL; }
 
 //----------------------------
-// Sound. STEP 6: ALSA/OSS or SDL_mixer based player.
+// Sound: see SoundPlayer.cpp
 
-C_simple_sound_player *C_simple_sound_player::Create(const wchar*, int){ return NULL; }
+// (C_simple_sound_player::Create is in SoundPlayer.cpp)
 
 //----------------------------
 // Desktop integration (wallpaper) - not applicable on this device. (Messaging: Messaging.cpp)

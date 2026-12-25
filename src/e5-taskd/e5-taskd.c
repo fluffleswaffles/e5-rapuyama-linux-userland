@@ -37,7 +37,8 @@
  *   e5-taskd -l                      print every key event (find your key codes)
  *   e5-taskd -p                      print the menu's process tree as text (no screen, no freezing)
  *   e5-taskd -k CODE [-t SEC] [-c FILE] [-m UP,DOWN,OK,DEL] [-x SCRIPT] [-S]
- *      -k  trigger key (hold)            -t  hold time, default 0.5 s
+ *      -k  trigger key (hold)            -t  hold time, default 0.5 s; 0 = a single press opens the
+ *          list (and a quick tap no longer goes to the menu)
  *      -c  settings file: the hold time changed in the list (last row) is saved here and loaded
  *          at start (-t on the command line wins). Put it somewhere that survives reboots.
  *      -m  list keys, default 103,108,28,14  (up, down, enter, backspace)
@@ -1014,7 +1015,7 @@ static long mem_total_kb(void);
 static long hold_ms = 500;             /* how long the trigger key is held to open the list */
 static const char *conf_path;           /* -c FILE, else $HOME/e5-taskd.conf */
 static char conf_default_buf[256];
-static const long hold_steps[] = { 500, 1000, 1500, 2000, 3000, 4000, 5000 };
+static const long hold_steps[] = { 0, 500, 1000, 1500, 2000, 3000, 4000, 5000 };
 #define NSTEPS ((int)(sizeof hold_steps / sizeof hold_steps[0]))
 
 
@@ -1041,7 +1042,7 @@ static void conf_load(void)
 	buf[n] = 0;
 	if ((p = strstr(buf, "hold_ms=")) != NULL) {
 		long v = atol(p + 8);
-		if (v >= 200 && v <= 30000) hold_ms = v;
+		if (v == 0 || (v >= 200 && v <= 30000)) hold_ms = v;      /* 0 = single press */
 	}
 }
 
@@ -1092,7 +1093,8 @@ static void build_entries(void)
 	{
 		struct ent *e = &ents[nent++];
 		e->slot = SLOT_SETTING; e->pid = 0; e->depth = 0; e->rss_kb = -1;
-		snprintf(e->name, sizeof e->name, "Hold time: %ld.%ld s  (ENTER: change)", hold_ms / 1000, hold_ms % 1000 / 100);
+		if (hold_ms) snprintf(e->name, sizeof e->name, "Task list key: hold %ld.%ld s  (ENTER: change)", hold_ms / 1000, hold_ms % 1000 / 100);
+		else snprintf(e->name, sizeof e->name, "Task list key: single press  (ENTER: change)");
 	}
 }
 
@@ -1382,7 +1384,7 @@ static void ui_loop(int trigger, int *target, int *kill_ent)
 						ui_send_list();                 /* the list stays open */
 					}
 				} else if (sscanf(buf, "HOLD %d", &arg) == 1) {
-					if (arg >= 100 && arg <= 60000) {
+					if (arg == 0 || (arg >= 100 && arg <= 60000)) {     /* 0 = a single press opens the list */
 						hold_ms = arg;
 						conf_save();
 						klog("e5-taskd: hold time %ld ms\n", hold_ms);
@@ -1922,7 +1924,7 @@ int main(int argc, char **argv)
 
 	for (;;) {
 		int timeout = -1, nfd = ndev + (sock >= 0);
-		if (!listen_only && down_at >= 0 && !fired) {
+		if (!listen_only && down_at >= 0 && !fired && hold_ms > 0) {
 			long left = down_at + hold_ms - now_ms();
 			timeout = left > 0 ? (int)left : 0;
 		}
@@ -1989,7 +1991,10 @@ int main(int argc, char **argv)
 				} else if (ev.code == key) {
 					if (ev.value == 1) { down_at = now_ms(); fired = 0; tap_ok = !tap_wake; }
 					else if (ev.value == 0) {
-						if (tap_ok && down_at >= 0 && !fired && !scr_only) tap_menu();   /* released before the hold time */
+						if (tap_ok && down_at >= 0 && !fired && !scr_only) {      /* released before the hold time */
+							if (hold_ms == 0) taskman(script, key, keys);       /* single press mode: the list */
+							else tap_menu();
+						}
 						tap_ok = 0;
 						down_at = -1; fired = 0;
 					}
@@ -1998,7 +2003,7 @@ int main(int argc, char **argv)
 		}
 		if (sock >= 0 && (pfd[ndev].revents & POLLIN))
 			serve_client(sock);
-		if (!listen_only && down_at >= 0 && !fired && now_ms() - down_at >= hold_ms) {
+		if (!listen_only && down_at >= 0 && !fired && hold_ms > 0 && now_ms() - down_at >= hold_ms) {
 			fired = 1;
 			if (scr_only) run(script);
 			else taskman(script, key, keys);

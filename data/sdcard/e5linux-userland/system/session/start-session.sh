@@ -9,21 +9,17 @@ SD=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 mkdir -p "$SD/data"
 cd "$SD/data" || exit 1
 export PATH="$SD/system/bin:$PATH"
-
-# Linux 6.7+ without SMP lets the per-CPU page cache grow to 1/8 of the RAM (about 22 MB here).
-# Freed memory then hides in it and "free" looks lower than it is. 1/128 keeps about 1.7 MB.
-# Found by fluffleswaffles.
-echo 128 > /proc/sys/vm/percpu_pagelist_high_fraction 2>/dev/null
 export HOME="$SD/data" TERM=linux
 
-# the user's files on the card: kmaps/*.kmap for e5-keymap, data/ for settings
-# (themes, fonts and wallpapers are in menu/ and system/share/)
+# the user's files on the card: themes/ and fonts/ (the apps look there first),
+# kmaps/*.kmap for e5-keymap, data/ for settings
 export E5_ROOT="$SD"
 export LVLAYOUT_DIR="$SD/kmaps"
 export LVLAYOUT_STATE="$SD/data/kmap.current"
 
 # patched SDL 1.2: framebuffer without a tty, keys from /dev/input, apps stop
 # themselves when switched away
+export SDL_AUDIODRIVER=alsa
 export SDL_VIDEODRIVER=fbcon
 export SDL_FBDEV=/dev/fb0
 export SDL_INPUT_LINUXEV=1
@@ -31,11 +27,20 @@ export SDL_NOMOUSE=1
 export SDL_FBCON_SHADOW=1
 export SDL_FBCON_SUSPEND=1
 export SDL_FBCON_NOTTY=1
+export ALSA_CONFIG_PATH="$SD/system/share/alsa/alsa.conf"
+
 
 vt=$(cat /sys/class/tty/tty0/active 2>/dev/null)
 [ -c "/dev/$vt" ] || vt=tty1
 LOG=/tmp/e5-session.log                     # in RAM; e5-taskd appends app output here too
 : > "$LOG"
+
+# E5 modem runtime (audio / 3G tests): it must start within ~90 s of boot, so it goes
+# first and in the background (wifi and the launcher below compete for the cpu: if the
+# firmware resets with "reset 9", run it in the foreground instead: drop the final &).
+# files: $SD/system/e5rt/ = the contents of e5-runtime.tar. Without that folder: nothing.
+RT="$SD/system/e5rt/e5-runtime.sh"
+[ -f "$RT" ] && sh "$RT" start >> "$LOG" 2>&1 &
 
 # the layout chosen in e5-keymap
 command -v e5-keymap > /dev/null && e5-keymap --apply >> "$LOG" 2>&1

@@ -18,12 +18,12 @@ OBJDIR   := $(OUT)/obj/third_party/$(APP_NAME)
 BIN      := $(OUT)/bin/$(APP_NAME)
 APPDIR   := $(OUT)/apps/$(APP_NAME)
 
-CXXDEFS  = -DGP2X -DRES320X240 -DNOOPENGL -DNOSOUND -DINPUT_SETTINGS
+CXXDEFS  = -DGP2X -DRES320X240 -DNOOPENGL -DINPUT_SETTINGS
 CXXFLAGS = $(ARCH) $(CXXDEFS) -Wall -O2 -std=gnu++03 \
            $(shell $(SDLCONFIG) --cflags)
 
 # order matters for static libs: users first, then what they need
-CXXLIBS = -static -L$(SDK)/lib -lSDL_image -lpng -ljpeg -lz \
+CXXLIBS = -static -L$(SDK)/lib -lSDL_mixer -lvorbisfile -lvorbis -logg -lSDL_image -lpng -ljpeg -lz \
           $(shell $(SDLCONFIG) --static-libs)
 
 # not built (as before): music_manager musicref sound
@@ -31,7 +31,7 @@ SRCS = badguy bitmask button collision configfile intro gameloop globals \
 	high_scores level leveleditor lispreader menu particlesystem physic \
 	player scene screen setup special supertux text texture timer title \
 	type world worldmap tile mousecursor resources gameobjs sprite \
-	sprite_manager
+	sprite_manager music_manager musicref sound
 OBJ  = $(SRCS:%=$(OBJDIR)/%.o)
 
 all: $(BIN)

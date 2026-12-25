@@ -66,6 +66,7 @@ Do not store passwords or private files on this setup, and do not use it on publ
   31 apps, as memory allows)
 - Terminal, file manager (X-plore), network, keyboard layout and screen recorder apps
 - SuperTux and Hextris
+- Sound for SDL and ALSA programs (playback, through the modem DSP; see [Audio](#technical-notes-audio))
 - Wi-Fi (WPA/WPA2, one saved network), power save switch, FTP server
 - Screen timeout and keyboard light settings
 - QWERTY and AZERTY keymaps, plus your own layouts loaded from the card
@@ -97,14 +98,15 @@ and fonts (`menu/themes/`, `menu/fonts/`).
 
 ```
 E:\e5linux-userland\  seen as /sd in Linux (the whole card is /card)
-  system/bin/          programs
+  system/bin/          programs, including aplay, amixer and speaker-test
   system/share/        files shipped with the system, including the built-in themes
+  system/share/alsa/   the ALSA configuration (alsa.conf and what it includes, asound-e5.conf)
   system/session/      start-session.sh
   system/VERSION
   menu/                launcher settings and entries (sections/*/*.lnk), your themes/ and fonts/
   kmaps/               keyboard layouts (*.kmap)
   apps/                supertux, xplore, hextris
-  data/                settings, saved Wi-Fi network, recordings; $HOME
+  data/                settings, saved Wi-Fi network, recordings; $HOME; audio-volume (volume setting)
 ```
 
 Logs are kept in RAM and are lost at reboot.
@@ -123,6 +125,10 @@ Logs are kept in RAM and are lost at reboot.
 | Backspace | Delete an app entry |
 | Menu key, short press | Back to the launcher |
 | **Hold the menu key** (0.5 s by default) | Task list |
+
+In the task list, *Menu > Task list key...* chooses how the task list is opened: by holding the menu key
+(0.5 to 5 s) or by a **single press**. With *Single press* a short press opens the list, and it no
+longer goes back to the launcher (use the launcher entry in the list). The choice is saved with the hold time.
 
 The softkey, call key and Backspace actions above are those of the launcher.
 
@@ -174,8 +180,10 @@ selectorfilter=.iso,.bin
 ```
 
 `env` sets environment variables for that app only: *Edit application > Environment* in the menu, as
-`NAME=value` words separated by spaces, with quotes around a value that contains spaces. They are
-applied after `home`, so a link can also override `HOME`.
+`NAME=value`, one per line, in a wide multi-line editor (Enter adds a line, Home/OK saves). In the
+`.lnk` file they are one line of words separated by spaces, with quotes around a value that contains
+spaces. They are applied after `home`, so a link can also override `HOME`. *Parameters* uses the
+same wide editor (a line break becomes a space).
 
 With `selectordir`, you pick a file before the app starts. `params` can use `[selFullPath]`,
 `[selFile]`, `[selFileFull]` and `[selExt]`.
@@ -215,18 +223,61 @@ start. Also usable from a shell: `e5-keymap --list`, `e5-keymap --apply`.
 
 ### Screen recorder (`e5-recorder`)
 
-Records the screen into RAM and writes a `recNNN.fbz` file to `data/` afterwards, so the card
-does not slow the recording down. You can set the frame rate, maximum length, memory budget and
-start delay. It keeps recording in the background; start it again to see progress, stop or abort.
-Convert the file on a computer with `fbz2mp4.py` (needs ffmpeg):
+Captures the screen: a **video** (kept in RAM and written to a `recNNN.fbz` file afterwards, so the card
+does not slow the recording down) or a **screenshot** (`shotNNN.png`). Pick *Capture: Video* or
+*Screenshot* on the first page. For video you can set the frame rate, maximum length, memory budget, audio
+and start delay; *Start recording* closes the app, and the recording carries on in the background (open
+the recorder again to see progress, stop or abort). A screenshot has no options: it is taken with the
+capture key.
+
+Convert a video on a computer with `scripts/fbz2mp4.py` (needs python3, numpy and ffmpeg). The sound,
+if there is any, is the `recNNN.wav` next to the `.fbz`; it is found and added by itself:
 
 ```sh
-python3 fbz2mp4.py rec001.fbz out.mp4
+python3 fbz2mp4.py rec001.fbz out.mp4              # picture + rec001.wav
+python3 fbz2mp4.py rec001.fbz out.mp4 --no-audio   # picture only
+python3 fbz2mp4.py rec001.fbz out.mp4 --scale 2    # 640x480
 ```
+
+- **Capture key:** in *Settings > Capture key*, hold a combination of up to 3 keys, then let go. From
+  then on this one key works in every app: it takes a screenshot, or it starts a video. Pressing it
+  again **stops** the video, and the recorder comes to the front with *Save* and *Discard* (the frames
+  wait in RAM, and are saved by themselves after 15 minutes). Pressing the key inside the recorder
+  starts the capture and minimizes it. Holding the key or pressing it twice quickly counts once, and a
+  second recording cannot start while one is running. Backspace on the row clears the key. The app in
+  front receives the key too, so pick a combination it does not use. A recording started with the key
+  has no start delay.
+- **Key listener:** setting a key starts a small background program (`e5-recorder --hotkeys`; log
+  `/tmp/e5-hotkeys.log`). *Settings > Key listener* shows whether it runs and stops or starts it. It starts
+  by itself every time you open the recorder (and stays until power off or until you stop it there). It
+  does not start at boot: to have it from boot, add `e5-recorder --hotkeys &` to `start-session.sh`.
+- **Beep:** one short beep when a capture starts, two lower ones when a video stops (*Settings > Beep*).
+  It is played with `aplay`, which has to be in the system; without it there is no beep.
+- **Audio:** *Off*, *Full* (48 kHz stereo) or *Light* (24 kHz mono, a quarter of the RAM). The sound is
+  what the programs play (taken from `e5-audiod`, so it must be running; there is no microphone). It is
+  counted in the RAM budget.
+- **Save folder:** *Settings > Save folder* opens a folder browser (Enter opens a folder, Left goes up,
+  *Use this* picks it). The settings are kept in `data/e5-recorder.conf`.
+
+### Clipboard
+
+One clipboard for all programs: text (UTF-8, up to 32 KB) and the last 8 copies, kept in RAM in the single
+binary file `/tmp/e5-clip.bin` (so it is empty after a reboot). There is no daemon, and the file is always
+replaced as a whole, so a program that is frozen in the background can never block another one.
+
+- **In the text editors of the launcher** (and every app that uses `ui_edit` / `ui_edit_ml` from `lvui.h`):
+  hold **Shift** for half a second (or press Shift + Left/Right) and the softkeys become **[Copy]**
+  **[Paste]** (*Paste* only shows when the clipboard has something in it). The arrows then select text, **Backspace** cuts the selection, **Enter** leaves the mode
+  (so does typing a character, or pressing or holding Shift again, which hides the bar). *Copy* with nothing selected copies the whole
+  text. Password boxes cannot copy, but they can paste.
+- **From the shell / scripts:** `e5-clip set TEXT` (or `echo hi | e5-clip set`), `e5-clip get`,
+  `e5-clip list`, `e5-clip pick N`, `e5-clip clear`.
+- **In your own program:** `#include "libclip.h"` (header only): `clip_set(text, len)`,
+  `clip_get(buf, max)`, `clip_hist(i, buf, max)`, `clip_seq()`.
 
 ### Games
 
-**SuperTux** 0.1.3 (MiyooCFW port), at 320x240, without sound.
+**SuperTux** 0.1.3 (MiyooCFW port), at 320x240, with sound (SDL_mixer: WAV and Ogg).
 
 **Hextris**, a C port of the puzzle game for keypad phones, drawn in software with no extra libraries.
 Rotate the hexagon with the left and right arrows (or `A` and `D`) to match falling blocks of the same
@@ -326,6 +377,67 @@ daemon also handles the screen off timeout.
   the keys and redraws the whole screen. Key translation follows the console keymap, including
   the Shift, Sym and Fn layers.
 
+## Technical notes: audio
+
+The E5 has no sound chip that Linux can drive. Its sound goes through the **modem DSP**, which is
+controlled by the phone's own modem firmware (the ISASW). That firmware runs here as an ordinary
+Linux process. The chain, from the apps down:
+
+1. **Apps** (SDL with the ALSA backend, `aplay`) play to the default ALSA device. It is a `plug`
+   in front of the loopback card, so any format is converted to 16-bit stereo, 48000 Hz
+   (`asound-e5.conf`, installed as `/etc/asound.conf`).
+2. **`snd-aloop`** is a virtual sound card in the kernel (card name `Loopback`). What a program plays
+   into one end can be read from the other.
+3. **`e5-audiod`** reads the other end and writes the samples into the **DSP's PCM ring** (a buffer
+   in the DSP's memory, at DSP address `0x176c54`, `0xf000` bytes on firmware 071.003, mapped through
+   `/dev/mem`). It opens the DSP stream only while a program plays, and applies the volume in software.
+4. **`e5rt`** is the modem runtime. The DSP stream is opened and controlled with Phonet/ISI messages
+   to the DSP and the firmware's audio server, which only exist while `e5rt` runs.
+5. **`rapuyama-acodec-clock.ko`** keeps the codec clock on (the firmware's own clock requests do
+   not reach the hardware).
+
+All of this is started by **`e5-runtime.sh start`** (boot files, not in this repository): the modem
+runtime first, then the clock module, the loopback card, `/etc/asound.conf` and `e5-audiod`.
+`e5-runtime.sh audio` repeats only the audio part, `status` shows what is running, `tone` plays a
+test tone straight into the DSP ring (stop `e5-audiod` playing first: see below).
+
+### Recording what the phone plays (the audio tap)
+
+`e5-audiod` also offers a copy of what is played, taken before the volume, on the socket
+`/run/e5-rt/audio-tap` (`-t <path>` changes it, `-t -` turns it off; up to 2 readers). Each message
+is a 24-byte header (`audiotap.h`: magic `E5T1`, type, channels, rate, byte count, a
+`CLOCK_MONOTONIC` time stamp in ns) plus data. `TAP_FORMAT` arrives on connect, then `TAP_START`,
+`TAP_AUDIO` and `TAP_END` follow the playback. A slow reader loses whole audio records (the gap shows
+in the time stamps) and never blocks playback. `e5-tapdump [-t seconds] [-p socket] out.wav` records a
+WAV file with silence and gaps put in the right place; a recorder app can read the same socket.
+
+### What the apps need
+
+- `SDL_AUDIODRIVER=alsa` and `ALSA_CONFIG_PATH=/sd/system/share/alsa/alsa.conf` in the session
+  environment (`start-session.sh`). The programs link `libasound` statically, which still reads its
+  configuration from files at run time, so `system/share/alsa/` has to be on the card.
+- SDL 1.2 and SDL_mixer are built with the ALSA backend (`third_party/SDL-1.2.15/build.sh`,
+  `scripts/build-sdl-libs.sh`), and `make alsa` has to run before them.
+
+### Rules and limits
+
+- **One stream at a time.** The DSP stops answering, and the modem firmware resets, if a second
+  program opens a PCM stream while one plays. `e5-audiod` and `e5pcm` share the lock
+  `/run/e5-dsppcm.lock`. The loopback has one substream, so a second player is refused.
+- **The modem runtime must start within about 90 seconds of boot and cannot be started twice**
+  (reboot first). It needs images taken from the phone's own memory at that time.
+- **Volume:** `LEVEL=0..100`, `MUTE=0|1`, square law, read again about once a second by `e5-audiod`
+  from a file in RAM (`/run/e5-rt/audio-volume`, linked as `/etc/e5-volume`). A copy of the
+  setting is kept in `data/audio-volume` and loaded at boot. The live file is in RAM because FAT32
+  stamps files with a 2 s resolution, which hides quick changes. Change it with
+  `e5-runtime.sh volume +5|-5|set N|mute|unmute|show`, never by editing the card copy while running.
+- **Start order:** the ACodec clock must not be switched on while the DSP is still starting (the
+  sound comes out noisy). `e5-runtime.sh audio` therefore waits until `e5rt` has run
+  `AUDIO_SETTLE` seconds (default 10) and the DSP audio server answers, then loads the clock and
+  starts `e5-audiod`. Counted from the `e5rt` start, so a later manual `audio` or `tone` does not wait.
+- **Not done yet:** microphone capture, headset and earpiece routes, switching routes when a
+  headset is plugged in, volume keys, mixing several programs.
+
 ## X-plore port
 
 [X-plore](https://github.com/turbanoff/X-plore) is by Lonely Cat Games, and its source has been
@@ -389,8 +501,9 @@ static, built for `-march=armv6zk -mfpu=vfp -mfloat-abi=softfp`.
 
 ```sh
 scripts/fetch-lvgl.sh                 # LVGL 9.6.0
-third_party/SDL-1.2.15/build.sh       # patched SDL, must come first
-scripts/build-sdl-libs.sh             # zlib, libpng, jpeg, FreeType, SDL_image/ttf/gfx
+make alsa                             # alsa-lib and alsa-utils (static); must come before SDL
+third_party/SDL-1.2.15/build.sh       # patched SDL (with the ALSA backend), must come first
+scripts/build-sdl-libs.sh             # zlib, libpng, jpeg, FreeType, libogg/libvorbis, SDL_image/ttf/gfx/mixer
 make sdcard                           # build everything, creates out/e5linux-userland and out/e5linux-userland.zip
 ```
 
@@ -412,7 +525,10 @@ header.
 
 ## Known limitations
 
-- No sound (no driver).
+- Sound is playback only: no microphone or recording, and one program plays at a time (a second one
+  gets "device busy"). Only the loudspeaker route is known; headset and earpiece are untested. There
+  are no volume keys yet: set the volume with `e5-runtime.sh volume`. Sound needs the modem
+  runtime (`e5-runtime.sh`, see below) and has been tested on firmware 071.003 only.
 - No real time clock: the time resets.
 - Wi-Fi only: no SIM or mobile data.
 - At most 31 apps open beside the launcher; free memory usually limits this sooner.

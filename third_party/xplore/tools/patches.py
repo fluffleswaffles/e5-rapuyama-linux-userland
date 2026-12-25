@@ -174,3 +174,29 @@ def apply(root):
     # recursive scans must not walk pseudo file systems from the root
     sub(fb, "      default:\n         FileBrowser_CollectFolderFiles(mod, fn, filenames, add_folders, folders_first);",
         "      default:\n#ifdef LINUX\n         if(!folder[0] && (!StrCmp(e.name, L\"proc\") || !StrCmp(e.name, L\"sys\") || !StrCmp(e.name, L\"dev\")))\n            break;\n#endif\n         FileBrowser_CollectFolderFiles(mod, fn, filenames, add_folders, folders_first);")
+
+    # --- tar / gz / tgz archives (LibSrc/Linux/TarPackage.cpp) ---------------------------------
+    sub(P("Include","ZipRead.h"), "      TYPE_RAR,\n", "      TYPE_RAR,\n      TYPE_TAR,\n")
+    sub(P("LcgApps","src","Parser.cpp"), '   {L"jar", C_client::FILE_TYPE_ARCHIVE},\n',
+        '   {L"jar", C_client::FILE_TYPE_ARCHIVE},\n#ifdef LINUX\n   {L"tar", C_client::FILE_TYPE_ARCHIVE},\n   {L"tgz", C_client::FILE_TYPE_ARCHIVE},\n   {L"gz", C_client::FILE_TYPE_ARCHIVE},\n#endif\n')
+    fb = P("LcgApps","src","FileBrowser.cpp")
+    sub(fb, "bool C_client_file_mgr::SetModeFileBrowser_Archive(const wchar *arch_name",
+        "#ifdef LINUX\nC_zip_package *CreateTarPackage(const wchar *fname);\nC_zip_package *CreateTarPackage(C_file *fp, bool take_ownership, const wchar *name_hint);\n#endif\n\nbool C_client_file_mgr::SetModeFileBrowser_Archive(const wchar *arch_name")
+    sub(fb, '#endif\n   if(ext==L"zip" || ext==L"jar")\n   {',
+        '''#endif
+#ifdef LINUX
+   if(ext==L"tar" || ext==L"gz" || ext==L"tgz"){
+      if(in_arch){
+         C_file *fp = in_arch->OpenFile(arch_name);
+         if(!fp)
+            return false;
+         in_arch_file_size = fp->GetFileSize();
+         arch = CreateTarPackage(fp, true, arch_name);
+         if(!arch)
+            delete fp;
+      }else
+         arch = CreateTarPackage(arch_name);
+   }else
+#endif
+   if(ext==L"zip" || ext==L"jar")
+   {''')

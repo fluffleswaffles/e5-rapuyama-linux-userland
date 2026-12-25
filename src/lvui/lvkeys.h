@@ -15,6 +15,7 @@
 #ifndef LVKEYS_H
 #define LVKEYS_H
 #include <stdint.h>
+#include <time.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -44,6 +45,17 @@ static int lvk_caps;
 static struct { uint32_t key; int state; } lvk_q[LVK_Q];
 static int lvk_qh, lvk_qt;
 static uint32_t lvk_last;
+/* a long press of Shift on its own (no other key meanwhile) = "clipboard mode" in the text boxes */
+#define LVK_SHIFT_LONG_MS 500
+static long long lvk_sh_t;
+static int lvk_sh_arm, lvk_sh_tap;
+
+static long long lvk_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
 
 static int lvk_load_keymap(void)
 {
@@ -177,6 +189,13 @@ static void lvk_kshift(int kg, int up)
 	}
 	if (kg < 0 || kg > 7)
 		return;
+	if (kg == KG_SHIFT) {
+		lvk_sh_arm = !up && !lvk_down[KG_SHIFT];       /* the first Shift going down starts the clock */
+		if (lvk_sh_arm) {
+			lvk_sh_t = lvk_ms();
+			lvk_sh_tap = 1;                             /* stays 1 if no other key comes before it is let go */
+		}
+	}
 	if (up) {
 		if (lvk_down[kg])
 			lvk_down[kg]--;
@@ -202,6 +221,8 @@ static void lvk_key(int code, int value)
 		else if (value == 1 && code == 125) lvk_push(LV_KEY_HOME);
 		return;
 	}
+	if (!up && !rep)
+		lvk_sh_arm = lvk_sh_tap = 0;                                 /* (a Shift press re-arms itself in lvk_kshift) */
 	fin = ((lvk_state | lvk_slock) ^ lvk_lock) & (LVK_TABLES - 1);
 	if (!lvk_has[fin]) {
 		v = lvk_map[0][code];
@@ -257,6 +278,28 @@ static void lvk_poll(void)
 					lvk_key(ev[j].code, ev[j].value);
 		}
 	}
+}
+
+/* is Shift held now / was it held alone for a long time (once per press) */
+static int lvk_shift_down(void) { return (lvk_state & (1u << KG_SHIFT)) != 0; }
+static int lvk_shift_long(void)
+{
+	if (lvk_sh_arm && lvk_shift_down() && lvk_ms() - lvk_sh_t >= LVK_SHIFT_LONG_MS) {
+		lvk_sh_arm = 0;
+		lvk_sh_tap = 0;                                 /* the long press is not also a tap */
+		return 1;
+	}
+	return 0;
+}
+
+/* Shift pressed and let go on its own (once per press) */
+static int lvk_shift_tap(void)
+{
+	if (lvk_sh_tap && !lvk_shift_down()) {
+		lvk_sh_tap = 0;
+		return 1;
+	}
+	return 0;
 }
 
 /* the LVGL keypad read callback */

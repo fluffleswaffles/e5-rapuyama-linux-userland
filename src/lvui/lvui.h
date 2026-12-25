@@ -29,6 +29,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include "lvgl.h"
+#include "libclip.h"
 
 /* ================================================================== theme */
 typedef struct {
@@ -745,14 +746,181 @@ typedef struct {
 	void (*done)(const char *, void *);
 	void *ud;
 	int secret, show, allow_empty;
+	int selmode, anchor, last;      /* clipboard mode: where the selection started, the cursor before the last key */
+	lv_obj_t *foot;                 /* the hint line under the box */
+	char foot_txt[64];
+	lv_timer_t *tm;                 /* watches for the long Shift */
 } ui_edit_t;
+
+#ifdef LVKEYS_H
+#define ui_shift_down() lvk_shift_down()
+#define ui_shift_long() lvk_shift_long()
+#define ui_shift_tap() lvk_shift_tap()
+#else
+#define ui_shift_down() 0
+#define ui_shift_long() 0
+#define ui_shift_tap() 0
+#endif
+#ifndef LV_LABEL_TEXT_SELECTION_OFF
+#define LV_LABEL_TEXT_SELECTION_OFF 0xFFFF
+#endif
+
+struct ui_modal_s;
+static void ui_edit_key(ui_modal_t *m, uint32_t k);
+static void ui_editml_key(ui_modal_t *m, uint32_t k);
+
+/* ---- clipboard in the text boxes (like S60): hold Shift for a moment (or Shift + Left/Right) and the
+ * softkeys become [Copy] [Paste]. The arrows then select, Backspace = cut, Enter / typing = leave the mode.
+ * Copy with nothing selected copies everything. Password boxes never copy. */
+static size_t ui_u8off(const char *s, uint32_t chars)       /* byte offset of character number `chars` */
+{
+	size_t i = 0;
+	while (s[i] && chars) {
+		i++;
+		while (((unsigned char)s[i] & 0xC0) == 0x80) i++;
+		chars--;
+	}
+	return i;
+}
+
+static void ui_ed_range(ui_edit_t *e, size_t *b0, size_t *b1, uint32_t *c0, uint32_t *c1)
+{
+	const char *t = lv_textarea_get_text(e->ta);
+	uint32_t cur = lv_textarea_get_cursor_pos(e->ta), lo = (uint32_t)e->anchor, hi = cur;
+	if (lo > hi) { uint32_t x = lo; lo = hi; hi = x; }
+	if (c0) *c0 = lo;
+	if (c1) *c1 = hi;
+	*b0 = ui_u8off(t, lo);
+	*b1 = ui_u8off(t, hi);
+}
+
+static void ui_ed_show_sel(ui_edit_t *e)
+{
+	lv_obj_t *lb = lv_textarea_get_label(e->ta);
+	uint32_t lo, hi;
+	size_t b0, b1;
+	if (!e->selmode) {
+		lv_label_set_text_selection_start(lb, LV_LABEL_TEXT_SELECTION_OFF);
+		lv_label_set_text_selection_end(lb, LV_LABEL_TEXT_SELECTION_OFF);
+		return;
+	}
+	ui_ed_range(e, &b0, &b1, &lo, &hi);
+	if (lo == hi) {
+		lv_label_set_text_selection_start(lb, LV_LABEL_TEXT_SELECTION_OFF);
+		lv_label_set_text_selection_end(lb, LV_LABEL_TEXT_SELECTION_OFF);
+	} else {
+		lv_label_set_text_selection_start(lb, lo);
+		lv_label_set_text_selection_end(lb, hi);
+	}
+}
+
+static void ui_ed_mode(ui_edit_t *e, int on)
+{
+	ui_modal_t *m = ui_mtop();
+	if (on == e->selmode) return;
+	e->selmode = on;
+	e->anchor = (int)lv_textarea_get_cursor_pos(e->ta);
+	if (on) {
+		lv_obj_t *lb = lv_textarea_get_label(e->ta);
+		lv_obj_set_style_bg_color(lb, lv_color_hex(ui.sel), LV_PART_SELECTED);
+		lv_obj_set_style_bg_opa(lb, LV_OPA_COVER, LV_PART_SELECTED);
+		lv_obj_set_style_text_color(lb, lv_color_hex(ui.seltext), LV_PART_SELECTED);
+		if (e->foot) lv_label_set_text(e->foot, "Arrows: select   Backspace: cut   Enter: back");
+		{                                                         /* Paste only when there is something to paste */
+			char one[4];
+			ui_set_softkeys(e->secret ? "" : "Copy", clip_get(one, sizeof one) > 0 ? "Paste" : "");
+		}
+	} else {
+		if (e->foot) lv_label_set_text(e->foot, e->foot_txt);
+		if (m) ui_set_softkeys(m->lsk, m->rsk);
+	}
+	ui_ed_show_sel(e);
+}
+
+static void ui_ed_copy(ui_edit_t *e, int cut)
+{
+	const char *t = lv_textarea_get_text(e->ta);
+	size_t b0, b1;
+	uint32_t c0, c1;
+	if (e->secret) return;
+	ui_ed_range(e, &b0, &b1, &c0, &c1);
+	if (c0 == c1) {
+		if (cut) return;                                 /* nothing selected: never cut everything */
+		clip_set(t, strlen(t));
+		return;
+	}
+	clip_set(t + b0, b1 - b0);
+	if (cut) {
+		lv_textarea_set_cursor_pos(e->ta, (int32_t)c1);
+		for (; c1 > c0; c1--) lv_textarea_delete_char(e->ta);
+	}
+}
+
+static void ui_ed_paste(ui_edit_t *e)
+{
+	static char buf[CLIP_MAX + 1];
+	int n = clip_get(buf, sizeof buf), i;
+	size_t b0, b1;
+	uint32_t c0, c1, room, have;
+	if (n <= 0) return;
+	if (lv_textarea_get_one_line(e->ta)) {                 /* one line: line breaks become spaces */
+		for (i = 0; i < n; i++) if (buf[i] == '\n' || buf[i] == '\r' || buf[i] == '\t') buf[i] = ' ';
+	}
+	ui_ed_range(e, &b0, &b1, &c0, &c1);
+	if (c1 > c0) {                                          /* replaces the selection */
+		lv_textarea_set_cursor_pos(e->ta, (int32_t)c1);
+		for (; c1 > c0; c1--) lv_textarea_delete_char(e->ta);
+	}
+	{                                                       /* the box refuses text that is too long: cut it */
+		uint32_t max = lv_textarea_get_max_length(e->ta);
+		have = 0;
+		{ const char *t = lv_textarea_get_text(e->ta); size_t k; for (k = 0; t[k]; k++) if (((unsigned char)t[k] & 0xC0) != 0x80) have++; }
+		if (max && have < max) {
+			room = max - have;
+			n = (int)ui_u8off(buf, room) < n ? (int)ui_u8off(buf, room) : n;
+			buf[n] = 0;
+		} else if (max) {
+			return;
+		}
+	}
+	lv_textarea_add_text(e->ta, buf);
+}
+
+/* before the text box sees the key: in clipboard mode the softkeys and Backspace are ours */
+static void ui_ed_pre(lv_event_t *ev)
+{
+	ui_modal_t *m = ui_mtop();
+	ui_edit_t *e;
+	uint32_t k = lv_event_get_key(ev);
+	if (!m || !(m->key == ui_edit_key || m->key == ui_editml_key)) return;
+	e = m->ud;
+	if (!e->selmode) return;
+	if (k == LV_KEY_HOME) ui_ed_copy(e, 0);
+	else if (k == LV_KEY_ESC) ui_ed_paste(e);
+	else if (k == LV_KEY_BACKSPACE || k == LV_KEY_DEL) ui_ed_copy(e, 1);
+	else if (k == LV_KEY_ENTER) { /* just leave the mode */ }
+	else if (k >= 32 && k != 127) { ui_ed_mode(e, 0); return; }        /* typing: leave the mode, the key goes on */
+	else return;                                                        /* arrows: the box moves the cursor */
+	ui_ed_mode(e, 0);
+	e->last = (int)lv_textarea_get_cursor_pos(e->ta);
+	lv_event_stop_processing(ev);
+}
+
+static void ui_ed_tick(lv_timer_t *t)
+{
+	ui_edit_t *e = lv_timer_get_user_data(t);
+	int tap = ui_shift_tap();                         /* (always read, so that it does not pile up) */
+	if (ui_shift_long()) ui_ed_mode(e, !e->selmode);
+	else if (tap && e->selmode) ui_ed_mode(e, 0);     /* Shift again: the bar goes away */
+}
 
 static void ui_edit_finish(ui_modal_t *m, int ok)
 {
 	ui_edit_t *e = m->ud;
-	char val[400];
+	char val[1024];
 	void (*done)(const char *, void *) = e->done;
 	void *ud = e->ud;
+	if (e->tm) lv_timer_delete(e->tm);
 	ui_cp(val, sizeof val, lv_textarea_get_text(e->ta));
 	if (ok && !val[0] && !e->allow_empty) ok = 0;
 	ui_modal_pop();
@@ -771,10 +939,36 @@ static void ui_edit_key(ui_modal_t *m, uint32_t k)
 	}
 }
 
+/* the multi-line page: Enter is a new line (the text box handles it), left softkey = OK, Esc = cancel */
+static void ui_editml_key(ui_modal_t *m, uint32_t k)
+{
+	if (k == LV_KEY_HOME) ui_edit_finish(m, 1);
+	else if (k == LV_KEY_ESC) ui_edit_finish(m, 0);
+}
+
 static void ui_edit_ta_key(lv_event_t *ev)
 {
 	ui_modal_t *m = ui_mtop();
-	if (m && m->key == ui_edit_key) ui_edit_key(m, lv_event_get_key(ev));
+	ui_edit_t *e;
+	uint32_t k = lv_event_get_key(ev);
+	if (!m || !(m->key == ui_edit_key || m->key == ui_editml_key)) return;
+	e = m->ud;
+	if (!e->selmode && ui_shift_down() &&
+	    (k == LV_KEY_LEFT || k == LV_KEY_RIGHT || (m->key == ui_editml_key && (k == LV_KEY_UP || k == LV_KEY_DOWN)))) {
+		int now = (int)lv_textarea_get_cursor_pos(e->ta);
+		ui_ed_mode(e, 1);
+		e->anchor = e->last;                      /* the selection starts where the cursor was before this key */
+		e->last = now;
+		ui_ed_show_sel(e);
+		return;
+	}
+	if (e->selmode) {                             /* the arrows move the end of the selection */
+		ui_ed_show_sel(e);
+		e->last = (int)lv_textarea_get_cursor_pos(e->ta);
+		return;
+	}
+	e->last = (int)lv_textarea_get_cursor_pos(e->ta);
+	m->key(m, k);
 }
 
 /* a text box whose cursor can be seen: a block in the text colour, the character under it in the
@@ -826,11 +1020,56 @@ static void ui_edit(const char *title, const char *hint, const char *initial, in
 	lv_obj_set_style_text_font(e->ta, ui.f_text, 0);
 	lv_obj_set_style_border_color(e->ta, lv_color_hex(ui.sel), 0);
 	lv_obj_set_style_radius(e->ta, ui.radius, 0);
+	lv_obj_add_event_cb(e->ta, ui_ed_pre, LV_EVENT_KEY | LV_EVENT_PREPROCESS, NULL);
 	lv_obj_add_event_cb(e->ta, ui_edit_ta_key, LV_EVENT_KEY, NULL);
 	lv_group_add_obj(ui_grp, e->ta);
 	lv_group_focus_obj(e->ta);
-	ui_label(m->root, secret ? "Enter: OK   Esc / Down: cancel   Up: show" : "Enter: OK   Esc / Down: cancel",
-	         ui.f_small, ui.dim, 12, ui.head_h + 14 + ui_lh(ui.f_small) + 6 + ui_lh(ui.f_text) + 30, ui.w - 24, LV_TEXT_ALIGN_LEFT);
+	ui_cp(e->foot_txt, sizeof e->foot_txt, secret ? "Enter: OK   Esc / Down: cancel   Up: show" : "Enter: OK   Esc / Down: cancel");
+	e->foot = ui_label(m->root, e->foot_txt, ui.f_small, ui.dim, 12,
+	                   ui.head_h + 14 + ui_lh(ui.f_small) + 6 + ui_lh(ui.f_text) + 30, ui.w - 24, LV_TEXT_ALIGN_LEFT);
+	e->last = (int)lv_textarea_get_cursor_pos(e->ta);
+	e->tm = lv_timer_create(ui_ed_tick, 60, e);
+}
+
+/* a page with a big multi-line text box (wraps long lines, scrolls); done(text, ud) on OK.
+ * Enter = new line, Up/Down/Left/Right move the cursor, left softkey = OK, Esc = cancel. */
+static void ui_edit_ml(const char *title, const char *hint, const char *initial, int allow_empty,
+                       void (*done)(const char *, void *), void *ud)
+{
+	ui_edit_t *e = calloc(1, sizeof *e);
+	ui_modal_t *m;
+	int ch, y, fy;
+	if (!e) return;
+	e->done = done;
+	e->ud = ud;
+	e->show = 1;
+	e->allow_empty = allow_empty;
+	m = ui_modal_push(1, "OK", "Cancel", ui_editml_key, e);
+	if (!m) { free(e); return; }
+	ui_page_header(m, title);
+	ch = ui_modal_h();
+	y = ui.head_h + 6;
+	ui_label(m->root, hint, ui.f_small, ui.dim, 12, y, ui.w - 24, LV_TEXT_ALIGN_LEFT);
+	y += ui_lh(ui.f_small) + 4;
+	fy = ch - ui_lh(ui.f_small) - 4;
+	e->ta = lv_textarea_create(m->root);
+	lv_obj_set_pos(e->ta, 12, y);
+	lv_obj_set_size(e->ta, ui.w - 24, fy - y - 4);
+	lv_textarea_set_one_line(e->ta, false);
+	lv_textarea_set_max_length(e->ta, 1000);
+	lv_textarea_set_text(e->ta, initial ? initial : "");
+	ui_ta_style(e->ta, ui.text, ui.pop);
+	lv_obj_set_style_text_font(e->ta, ui.f_text, 0);
+	lv_obj_set_style_border_color(e->ta, lv_color_hex(ui.sel), 0);
+	lv_obj_set_style_radius(e->ta, ui.radius, 0);
+	lv_obj_add_event_cb(e->ta, ui_ed_pre, LV_EVENT_KEY | LV_EVENT_PREPROCESS, NULL);
+	lv_obj_add_event_cb(e->ta, ui_edit_ta_key, LV_EVENT_KEY, NULL);
+	lv_group_add_obj(ui_grp, e->ta);
+	lv_group_focus_obj(e->ta);
+	ui_cp(e->foot_txt, sizeof e->foot_txt, "Enter: new line   Esc: cancel   Hold Shift: copy / paste");
+	e->foot = ui_label(m->root, e->foot_txt, ui.f_small, ui.dim, 12, fy, ui.w - 24, LV_TEXT_ALIGN_LEFT);
+	e->last = (int)lv_textarea_get_cursor_pos(e->ta);
+	e->tm = lv_timer_create(ui_ed_tick, 60, e);
 }
 
 /* ================================================================== file picker */

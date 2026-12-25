@@ -30,16 +30,17 @@ typedef struct { int slot; char state; char title[48]; } task_t;
 static task_t tasks[MAXT];
 static int ntasks, sel, front_slot;
 static long mem_total, mem_avail;
-static int hold_ms = 500;
+static int hold_ms = 1000;
 static int out_fd = 1;
 
 enum { M_LIST, M_MENU, M_HOLD, M_CONFIRM };
 static int mode;
 
 static lv_obj_t *ram, *listc, *lsk, *rsk, *pop, *note;
-static int pop_n, pop_sel;
+static int pop_n, pop_sel, pop_top;      /* pop_top: first visible row of a long popup */
+#define POP_ROWS 5                       /* at most this many rows are shown, the rest scrolls */
 static int pop_id[8];
-static const int hold_vals[] = { 500, 1000, 1500, 2000, 3000, 4000, 5000 };
+static const int hold_vals[] = { 0, 500, 1000, 1500, 2000, 3000, 4000, 5000 };
 #define NHOLD ((int)(sizeof hold_vals / sizeof *hold_vals))
 
 /* ---------------------------------------------------------------- output to e5-taskd */
@@ -154,20 +155,28 @@ static void pop_close(void)
 
 static void pop_draw(const char *const *labels, const int *checked, const int *enabled)
 {
-	int i, h = pop_n * 30 + 8;
+	int i, vis = pop_n < POP_ROWS ? pop_n : POP_ROWS, h = vis * 30 + 8;
+	if (pop_sel < pop_top)
+		pop_top = pop_sel;
+	if (pop_sel >= pop_top + vis)
+		pop_top = pop_sel - vis + 1;
 	if (pop)
 		lv_obj_delete(pop);
 	pop = box(lv_screen_active(), 4, BARY - h - 2, 176, h, C_POP);
 	lv_obj_set_style_radius(pop, 8, 0);
 	lv_obj_set_style_border_width(pop, 1, 0);
 	lv_obj_set_style_border_color(pop, lv_color_hex(C_BORDER), 0);
-	for (i = 0; i < pop_n; i++) {
+	for (i = pop_top; i < pop_top + vis; i++) {
 		int on = !enabled || enabled[i];
-		lv_obj_t *r = box(pop, 4, 4 + i * 30, 168, 28, i == pop_sel ? C_SEL : C_POP);
+		lv_obj_t *r = box(pop, 4, 4 + (i - pop_top) * 30, 168, 28, i == pop_sel ? C_SEL : C_POP);
 		lv_obj_set_style_radius(r, 6, 0);
 		text(r, labels[i], &lv_font_montserrat_14, !on ? C_DIM : i == pop_sel ? C_SELTEXT : C_TEXT, 10, 5);
 		if (checked && checked[i])
 			text(r, LV_SYMBOL_OK, &lv_font_montserrat_12, i == pop_sel ? C_SELTEXT : C_TEXT, 148, 7);
+	}
+	if (pop_n > vis) {                           /* a thin scroll bar: more rows above / below */
+		box(pop, 172, 4, 2, vis * 30 - 2, C_BORDER);
+		box(pop, 172, 4 + pop_top * (vis * 30 - 2) / pop_n, 2, vis * (vis * 30 - 2) / pop_n, C_SELTEXT);
 	}
 }
 
@@ -180,9 +189,10 @@ static void menu_open(void)
 	mode = M_MENU;
 	menu_labels[n] = "Open";                                   pop_id[n] = 0; menu_on[n++] = has;
 	menu_labels[n] = has && tasks[sel].slot == 0 ? "Restart menu" : "End task"; pop_id[n] = 1; menu_on[n++] = has;
-	menu_labels[n] = "Hold time...";                           pop_id[n] = 2; menu_on[n++] = 1;
+	menu_labels[n] = "Task list key...";                           pop_id[n] = 2; menu_on[n++] = 1;
 	menu_labels[n] = "Close list";                             pop_id[n] = 3; menu_on[n++] = 1;
 	pop_n = n;
+	pop_top = 0;
 	pop_sel = has ? 0 : 2;
 	pop_draw(menu_labels, NULL, menu_on);
 	softkeys("Select", "Cancel");
@@ -190,11 +200,12 @@ static void menu_open(void)
 
 static void hold_draw(void)
 {
-	static char lab[NHOLD][12];
+	static char lab[NHOLD][16];
 	static const char *ptr[NHOLD];
 	int chk[NHOLD], i;
 	for (i = 0; i < NHOLD; i++) {
-		snprintf(lab[i], sizeof lab[i], "%.1f s", hold_vals[i] / 1000.0);
+		if (hold_vals[i]) snprintf(lab[i], sizeof lab[i], "Hold %.1f s", hold_vals[i] / 1000.0);
+		else snprintf(lab[i], sizeof lab[i], "Single press");
 		ptr[i] = lab[i];
 		chk[i] = hold_vals[i] == hold_ms;
 	}
@@ -206,7 +217,8 @@ static void hold_open(void)
 {
 	int i;
 	mode = M_HOLD;
-	pop_sel = 1;
+	pop_sel = 2;
+	pop_top = 0;
 	for (i = 0; i < NHOLD; i++)
 		if (hold_vals[i] == hold_ms)
 			pop_sel = i;

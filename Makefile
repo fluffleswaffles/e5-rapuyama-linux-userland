@@ -7,6 +7,7 @@
 #   make LVGL_V=x.y.z      other LVGL version (run "make clean" when switching)
 #   make LVGL=path         LVGL sources elsewhere
 # first: scripts/fetch-lvgl.sh
+#   make alsa                     fetch + build alsa-lib/alsa-utils (static, before the SDL build.sh: SDL links it)
 #   make yaft supertux xplore hextris   third party programs (cross build; need SDL first)
 #   make third_party              all four, ready to copy in build/e5/{bin,apps}
 #   make sdcard                   build everything and stage out/e5linux-userland{,.zip}
@@ -60,7 +61,7 @@ THIRD_HAVE := $(if $(wildcard third_party/yaft*),yaft) \
 	$(if $(wildcard third_party/hextris*),hextris)
 
 # check the LVGL parts only if an app is going to be built
-ifneq ($(filter-out clean sdcard third_party $(THIRD) $(PROGS),$(or $(MAKECMDGOALS),all)),)
+ifneq ($(filter-out clean sdcard alsa third_party $(THIRD) $(PROGS),$(or $(MAKECMDGOALS),all)),)
 ifeq ($(wildcard $(UI)/lv_conf.h),)
 $(error $(UI)/lv_conf.h not found)
 endif
@@ -130,6 +131,13 @@ hextris:
 	+$(call third,hextris*) -f Makefile.e5 SCORE_FILE=$(HEXTRIS_SCORES) dist
 third_party: $(THIRD)
 .PHONY: third_party $(THIRD)
+
+# alsa-lib + aplay/amixer/speaker-test (needs network once, see scripts/fetch-alsa.sh); the SDL
+# build (third_party/SDL-1.2.15/build.sh) needs its libasound.a, so run this first
+alsa:
+	scripts/fetch-alsa.sh
+	HOST=$(HOST) scripts/build-alsa.sh
+.PHONY: alsa
 
 # builds everything first; SDL must be there (third_party/SDL-1.2.15/build.sh)
 sdcard:

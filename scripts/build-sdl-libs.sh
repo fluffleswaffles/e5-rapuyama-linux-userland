@@ -1,6 +1,6 @@
 #!/bin/sh
 # Cross-build the static SDL 1.2 add-on libraries (zlib, libpng, libjpeg,
-# FreeType, SDL_image, SDL_ttf, SDL_gfx). SDL 1.2 itself must already be
+# FreeType, libogg, libvorbis, SDL_image, SDL_ttf, SDL_gfx, SDL_mixer). SDL 1.2 itself must already be
 # installed into $PREFIX. Resumable: finished steps are skipped.
 #
 # usage: scripts/build-sdl-libs.sh [step...]     (no argument: all steps)
@@ -27,8 +27,11 @@ FT_V=2.13.2
 IMG_V=1.2.12
 TTF_V=2.0.11
 GFX_V=2.0.26
+OGG_V=1.3.5
+VORBIS_V=1.3.7
+MIX_V=1.2.12
 
-ALL="zlib png jpeg freetype sdlimage sdlttf sdlgfx"
+ALL="zlib png jpeg freetype sdlimage sdlttf sdlgfx ogg vorbis sdlmixer"
 
 die() { echo "error: $*" >&2; exit 1; }
 
@@ -194,6 +197,50 @@ b_sdlgfx() {
 	sdl_addon SDL_gfx SDL_*.h
 }
 
+b_ogg() {
+	f=libogg-$OGG_V.tar.xz
+	# downloads.xiph.org has had an invalid certificate: the mirrors come first, fetch tries each
+	fetch $f https://ftp.osuosl.org/pub/xiph/releases/ogg/$f \
+		https://github.com/xiph/ogg/releases/download/v$OGG_V/$f \
+		https://downloads.xiph.org/releases/ogg/$f
+	unpack $f libogg-$OGG_V
+	conf_cross
+	make -j"$JOBS"
+	make install
+}
+
+b_vorbis() {
+	f=libvorbis-$VORBIS_V.tar.xz
+	fetch $f https://ftp.osuosl.org/pub/xiph/releases/vorbis/$f \
+		https://github.com/xiph/vorbis/releases/download/v$VORBIS_V/$f \
+		https://downloads.xiph.org/releases/vorbis/$f
+	unpack $f libvorbis-$VORBIS_V
+	conf_cross --with-ogg="$PREFIX" --disable-oggtest --disable-docs --disable-examples
+	make -j"$JOBS"
+	make install
+}
+
+# SDL_mixer: wav + ogg (vorbis, linked statically); every other format off (SuperTux: wav sounds,
+# ogg music). The SDL audio backend (ALSA) is SDL's own, nothing to do here
+b_sdlmixer() {
+	f=SDL_mixer-$MIX_V.tar.gz
+	fetch $f https://www.libsdl.org/projects/SDL_mixer/release/$f
+	unpack $f SDL_mixer-$MIX_V
+	export CFLAGS="$CFLAGS -Wno-error=incompatible-pointer-types"
+	export LIBS="-lvorbisfile -lvorbis -logg -lm" 
+	conf_cross --with-sdl-prefix="$PREFIX" --disable-sdltest \
+		--enable-music-ogg --disable-music-ogg-shared \
+		--disable-music-mod --disable-music-midi --disable-music-timidity-midi \
+		--disable-music-native-midi --disable-music-native-midi-gpl \
+		--disable-music-flac --disable-music-mp3 --disable-music-mp3-mad-gpl \
+		--disable-music-fluidsynth --disable-music-cmd
+	# SDL_mixer's Makefile builds into build/ (target build/libSDL_mixer.la), not libSDL_mixer.la
+	mkdir -p build
+	make -j"$JOBS" build/libSDL_mixer.la
+	cp build/.libs/libSDL_mixer.a "$PREFIX/lib/"
+	cp SDL_mixer.h "$PREFIX/include/SDL/"
+}
+
 steps=${*:-$ALL}
 for s in $steps; do
 	case " $ALL " in
@@ -215,4 +262,4 @@ done
 
 echo
 echo "installed into $PREFIX"
-echo "link order: -lSDL_image -lSDL_ttf -lSDL_gfx -lfreetype -lpng -ljpeg -lz -lm \$($PREFIX/bin/sdl-config --static-libs)"
+echo "link order: -lSDL_mixer -lvorbisfile -lvorbis -logg -lSDL_image -lSDL_ttf -lSDL_gfx -lfreetype -lpng -ljpeg -lz -lm \$($PREFIX/bin/sdl-config --static-libs)"

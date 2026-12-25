@@ -194,6 +194,26 @@ static void FB_suspend_handler(int sig)
 	FB_suspend_req = 1;
 }
 
+
+/* Centred small modes (E5): when an application asks for a mode smaller than the screen, the display
+ * stays in its native mode. The application gets a software surface of the size it asked for, and
+ * every update copies the changed rectangles into the middle of the real framebuffer. The border is
+ * cleared, so nothing of the previous application stays visible around the picture.
+ * SDL_FBCON_NOCENTER=1 turns it off (the old behaviour: ask the kernel for the smaller mode).
+ * SDL_FBCON_NATIVE=WxH overrides the detected native size. SDL_FBCON_DONT_CLEAR=1 keeps the old
+ * contents of the framebuffer when a mode is set. */
+static int cen_native_w, cen_native_h;     /* native size of the display */
+static int cen_on;                         /* the current mode is a centred one */
+static char *cen_mem;                      /* the application's surface */
+static int cen_w, cen_h, cen_bpp;          /* its size, bytes per pixel */
+static int cen_ox, cen_oy;                 /* where it sits on the screen */
+static char *cen_fb;                       /* first pixel of the framebuffer */
+static int cen_pitch;                      /* pitch of the framebuffer */
+static int cen_fbw, cen_fbh;               /* size of the framebuffer in use */
+static void FB_CenterUpdate(_THIS, int numrects, SDL_Rect *rects);
+
+
+
 static int SDL_getpagesize(void)
 {
 #ifdef HAVE_GETPAGESIZE
@@ -728,6 +748,17 @@ static int FB_VideoInit(_THIS, SDL_PixelFormat *vformat)
 		current_h = vinfo.yres;
 	}
 
+	cen_native_w = current_w;
+	cen_native_h = current_h;
+	{
+		const char *nat = SDL_getenv("SDL_FBCON_NATIVE");
+		int nw, nh;
+		if ( nat && sscanf(nat, "%dx%d", &nw, &nh) == 2 && nw > 0 && nh > 0 ) {
+			cen_native_w = nw;
+			cen_native_h = nh;
+		}
+	}
+
 	/* Query for the list of available video modes */
 	current_index = ((vinfo.bits_per_pixel+7)/8)-1;
 	modesdb = fopen(FB_MODES_DB, "r");
@@ -1056,6 +1087,22 @@ static SDL_Surface *FB_SetVideoMode(_THIS, SDL_Surface *current,
 	int surfaces_len;
 	int fbbpp = FB_fbbpp ? FB_fbbpp : bpp;
 
+	int pw = width, ph = height;     /* the mode asked from the kernel */
+	int center = 0;
+
+	/* A mode smaller than the screen: keep the native mode and centre a software surface in it */
+	if ( rotate == FBCON_ROTATE_NONE && cen_native_w > 0 && cen_native_h > 0 &&
+	     !SDL_getenv("SDL_FBCON_NOCENTER") &&
+	     width <= cen_native_w && height <= cen_native_h &&
+	     (width < cen_native_w || height < cen_native_h) ) {
+		center = 1;
+		pw = cen_native_w;
+		ph = cen_native_h;
+		flags &= ~SDL_DOUBLEBUF;
+	}
+	cen_on = 0;
+
+
 	/* Set the terminal into graphics mode */
 	if ( FB_EnterGraphicsMode(this) < 0 ) {
 		return(NULL);
@@ -1079,18 +1126,18 @@ static SDL_Surface *FB_SetVideoMode(_THIS, SDL_Surface *current,
 	}
 
 	if ( !FB_keepmode &&
-	     ((vinfo.xres != width) || (vinfo.yres != height) ||
+	     ((vinfo.xres != pw) || (vinfo.yres != ph) ||
 	      (vinfo.bits_per_pixel != fbbpp) || (flags & SDL_DOUBLEBUF)) ) {
 		vinfo.activate = FB_ACTIVATE_NOW;
 		vinfo.accel_flags = 0;
 		vinfo.bits_per_pixel = fbbpp;
-		vinfo.xres = width;
-		vinfo.xres_virtual = width;
-		vinfo.yres = height;
+		vinfo.xres = pw;
+		vinfo.xres_virtual = pw;
+		vinfo.yres = ph;
 		if ( flags & SDL_DOUBLEBUF ) {
-			vinfo.yres_virtual = height*2;
+			vinfo.yres_virtual = ph*2;
 		} else {
-			vinfo.yres_virtual = height;
+			vinfo.yres_virtual = ph;
 		}
 		vinfo.xoffset = 0;
 		vinfo.yoffset = 0;
@@ -1107,7 +1154,7 @@ static SDL_Surface *FB_SetVideoMode(_THIS, SDL_Surface *current,
 #endif
 		if ( !shadow_fb &&
 				ioctl(console_fd, FBIOPUT_VSCREENINFO, &vinfo) < 0 ) {
-			vinfo.yres_virtual = height;
+			vinfo.yres_virtual = ph;
 			if ( ioctl(console_fd, FBIOPUT_VSCREENINFO, &vinfo) < 0 ) {
 				SDL_SetError("Couldn't set console screen info");
 				return(NULL);
@@ -1118,9 +1165,9 @@ static SDL_Surface *FB_SetVideoMode(_THIS, SDL_Surface *current,
 
 		/* Figure out how much video memory is available */
 		if ( flags & SDL_DOUBLEBUF ) {
-			maxheight = height*2;
+			maxheight = ph*2;
 		} else {
-			maxheight = height;
+			maxheight = ph;
 		}
 		if ( vinfo.yres_virtual > maxheight ) {
 			vinfo.yres_virtual = maxheight;
@@ -1162,7 +1209,8 @@ static SDL_Surface *FB_SetVideoMode(_THIS, SDL_Surface *current,
 	/* Save hardware palette, if needed */
 	FB_SavePalette(this, &finfo, &vinfo);
 
-	if (shadow_fb) {
+
+	if (shadow_fb && !center) {
 		if (vinfo.bits_per_pixel == 16) {
 			blitFunc = (rotate == FBCON_ROTATE_NONE ||
 					rotate == FBCON_ROTATE_UD) ?
@@ -1183,16 +1231,60 @@ static SDL_Surface *FB_SetVideoMode(_THIS, SDL_Surface *current,
 		}
 	}
 
+	/* Clear the whole framebuffer, so nothing of the previous application is left around the picture */
+	if ( (!shadow_fb || center) && FB_blit_ok && !SDL_getenv("SDL_FBCON_DONT_CLEAR") ) {
+		size_t clr = (size_t)finfo.line_length * vinfo.yres_virtual;
+		if ( clr > (size_t)(mapped_memlen - mapped_offset) ) {
+			clr = mapped_memlen - mapped_offset;
+		}
+		SDL_memset(mapped_mem+mapped_offset, 0, clr);
+	}
+
+	/* A centred mode: the application draws in memory, the updates copy it to the middle of the screen */
+	if ( center ) {
+		int bytes = (vinfo.bits_per_pixel + 7) / 8;
+		if ( vinfo.xres < width || vinfo.yres < height ) {
+			SDL_SetError("The display is smaller than the requested mode");
+			return(NULL);
+		}
+		if ( cen_mem ) {
+			SDL_free(cen_mem);
+			cen_mem = NULL;
+		}
+		cen_mem = (char *)SDL_malloc((size_t)width * height * bytes);
+		if ( cen_mem == NULL ) {
+			SDL_OutOfMemory();
+			return(NULL);
+		}
+		SDL_memset(cen_mem, 0, (size_t)width * height * bytes);
+		cen_w = width;
+		cen_h = height;
+		cen_bpp = bytes;
+		cen_fbw = vinfo.xres;
+		cen_fbh = vinfo.yres;
+		cen_ox = (vinfo.xres - width) / 2;
+		cen_oy = (vinfo.yres - height) / 2;
+		cen_pitch = finfo.line_length;
+		cen_fb = mapped_mem + mapped_offset;
+		cen_on = 1;
+	}
+
 	/* Set up the new mode framebuffer */
 	current->flags &= SDL_FULLSCREEN;
-	if (shadow_fb) {
+	if (shadow_fb || center) {
 		current->flags |= SDL_SWSURFACE;
 	} else {
 		current->flags |= SDL_HWSURFACE;
 	}
-	current->w = vinfo.xres;
-	current->h = vinfo.yres;
-	if (shadow_fb) {
+	if (center) {
+		current->flags |= SDL_PREALLOC;     /* the driver owns the pixels */
+	}
+	current->w = center ? width : vinfo.xres;
+	current->h = center ? height : vinfo.yres;
+	if (center) {
+		current->pitch = width * cen_bpp;
+		current->pixels = cen_mem;
+	} else if (shadow_fb) {
 		current->pitch = current->w * ((vinfo.bits_per_pixel + 7) / 8);
 		current->pixels = shadow_mem;
 		physlinebytes = finfo.line_length;
@@ -1203,8 +1295,8 @@ static SDL_Surface *FB_SetVideoMode(_THIS, SDL_Surface *current,
 
 	/* Set up the information for hardware surfaces */
 	surfaces_mem = (char *)current->pixels +
-		vinfo.yres_virtual*current->pitch;
-	surfaces_len = (shadow_fb) ?
+		(center ? 0 : vinfo.yres_virtual*current->pitch);
+	surfaces_len = (shadow_fb || center) ?
 		0 : (mapped_memlen-(surfaces_mem-mapped_mem));
 
 	FB_FreeHWSurfaces(this);
@@ -1234,7 +1326,7 @@ static SDL_Surface *FB_SetVideoMode(_THIS, SDL_Surface *current,
 	}
 
 	/* Set the update rectangle function */
-	this->UpdateRects = FB_DirectUpdate;
+	this->UpdateRects = center ? FB_CenterUpdate : FB_DirectUpdate;
 
 	/* We're done */
 	return(current);
@@ -1563,6 +1655,65 @@ static void FB_blit16blocked(Uint8 *byte_src_pos, int src_right_delta, int src_d
 	}
 }
 
+
+/* Copy the changed rectangles of a centred surface into the middle of the framebuffer.
+ * An update of the whole surface also repaints the border, which makes a repaint after a task
+ * switch (the other application drew over the screen) complete. */
+static void FB_CenterUpdate(_THIS, int numrects, SDL_Rect *rects)
+{
+	int i, y;
+
+	if ( !cen_on || cen_mem == NULL || cen_fb == NULL || switched_away || !FB_blit_ok ) {
+		return;
+	}
+	for ( i = 0; i < numrects; ++i ) {
+		int x1 = rects[i].x, y1 = rects[i].y;
+		int x2 = x1 + rects[i].w, y2 = y1 + rects[i].h;
+
+		if ( rects[i].w == 0 && rects[i].h == 0 && x1 == 0 && y1 == 0 ) {
+			x2 = cen_w;                          /* SDL_UpdateRect(s, 0, 0, 0, 0) */
+			y2 = cen_h;
+		}
+		if ( x1 < 0 ) x1 = 0;
+		if ( y1 < 0 ) y1 = 0;
+		if ( x2 > cen_w ) x2 = cen_w;
+		if ( y2 > cen_h ) y2 = cen_h;
+		if ( x2 <= x1 || y2 <= y1 ) {
+			continue;
+		}
+		if ( x1 == 0 && y1 == 0 && x2 == cen_w && y2 == cen_h ) {
+			/* the whole picture: clear the four border strips too */
+			if ( cen_oy > 0 ) {
+				SDL_memset(cen_fb, 0, (size_t)cen_pitch * cen_oy);
+			}
+			if ( cen_oy + cen_h < cen_fbh ) {
+				SDL_memset(cen_fb + (size_t)(cen_oy + cen_h) * cen_pitch, 0,
+				           (size_t)cen_pitch * (cen_fbh - cen_oy - cen_h));
+			}
+			if ( cen_ox > 0 || cen_ox + cen_w < cen_fbw ) {
+				for ( y = 0; y < cen_h; ++y ) {
+					char *row = cen_fb + (size_t)(cen_oy + y) * cen_pitch;
+					if ( cen_ox > 0 ) {
+						SDL_memset(row, 0, (size_t)cen_ox * cen_bpp);
+					}
+					if ( cen_ox + cen_w < cen_fbw ) {
+						SDL_memset(row + (size_t)(cen_ox + cen_w) * cen_bpp, 0,
+						           (size_t)(cen_fbw - cen_ox - cen_w) * cen_bpp);
+					}
+				}
+			}
+		}
+		for ( y = y1; y < y2; ++y ) {
+			SDL_memcpy(cen_fb + (size_t)(cen_oy + y) * cen_pitch + (size_t)(cen_ox + x1) * cen_bpp,
+			           cen_mem + (size_t)y * cen_w * cen_bpp + (size_t)x1 * cen_bpp,
+			           (size_t)(x2 - x1) * cen_bpp);
+		}
+	}
+}
+
+
+
+
 static void FB_DirectUpdate(_THIS, int numrects, SDL_Rect *rects)
 {
 	int width = cache_vinfo.xres;
@@ -1687,7 +1838,18 @@ void FB_RefreshScreen(_THIS)
 {
 	SDL_Rect r;
 
-	if (!shadow_fb || this->screen == NULL) {
+	if (this->screen == NULL) {
+		return;
+	}
+	if (cen_on) {                       /* a centred mode: the whole picture and the border */
+		r.x = 0;
+		r.y = 0;
+		r.w = cen_w;
+		r.h = cen_h;
+		FB_CenterUpdate(this, 1, &r);
+		return;
+	}
+	if (!shadow_fb) {
 		return;
 	}
 	r.x = 0;
@@ -2009,6 +2171,10 @@ static void FB_VideoQuit(_THIS)
 			SDL_memcpy(flip_address[0], flip_address[1], this->screen->pitch * this->screen->h);
 		}
 
+		if ( cen_on && !dontClearPixels && cen_fb && FB_blit_ok && FB_InGraphicsMode(this) ) {
+			SDL_memset(cen_fb, 0, (size_t)cen_pitch * cen_fbh);   /* the real framebuffer */
+		}
+		cen_on = 0;
 		if ( !dontClearPixels && this->screen->pixels && FB_InGraphicsMode(this) ) {
 #if defined(__powerpc__) || defined(__ia64__)	/* SIGBUS when using SDL_memset() ?? */
 			Uint8 *rowp = (Uint8 *)this->screen->pixels;
@@ -2044,6 +2210,17 @@ static void FB_VideoQuit(_THIS)
 
 	/* Clean up the memory bucket list */
 	FB_FreeHWSurfaces(this);
+
+	/* the surface of a centred mode */
+	cen_on = 0;
+	cen_fb = NULL;
+	if ( cen_mem ) {
+		if ( this->screen && this->screen->pixels == (void *)cen_mem ) {
+			this->screen->pixels = NULL;
+		}
+		SDL_free(cen_mem);
+		cen_mem = NULL;
+	}
 
 	/* Close console and input file descriptors */
 	if ( console_fd > 0 ) {

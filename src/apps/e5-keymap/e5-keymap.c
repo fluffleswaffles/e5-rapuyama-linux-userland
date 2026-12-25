@@ -20,6 +20,21 @@ static int nnames;
 static char cur[NAMELEN];
 static lv_obj_t *status, *pill, *btns[MAXL];
 
+static void do_pick(int i);
+
+/* the left softkey (LV_KEY_HOME) loads the layout under the cursor; Esc = right softkey = quit */
+static void km_key(lv_event_t *e)
+{
+	if (lv_event_get_key(e) == LV_KEY_HOME) {
+		lv_obj_t *f = lv_group_get_focused(lv_group_get_default());
+		int j;
+		for (j = 0; j < nnames; j++)
+			if (btns[j] == f) { do_pick(j); return; }
+		return;
+	}
+	lva_key_cb(e);
+}
+
 static int cmp(const void *a, const void *b) { return strcmp((const char *)a, (const char *)b); }
 
 static void scan(void)
@@ -79,9 +94,8 @@ static void say(const char *txt, uint32_t color)
 	lv_obj_set_style_text_color(status, lv_color_hex(color), 0);
 }
 
-static void picked(lv_event_t *e)
+static void do_pick(int i)
 {
-	int i = (int)(intptr_t)lv_event_get_user_data(e);
 	char buf[96];
 	if (apply(names[i]) == 0) {
 		int j;
@@ -95,6 +109,11 @@ static void picked(lv_event_t *e)
 		snprintf(buf, sizeof buf, LV_SYMBOL_WARNING "  loading %s failed", names[i]);
 		say(buf, C_BAD);
 	}
+}
+
+static void picked(lv_event_t *e)
+{
+	do_pick((int)(intptr_t)lv_event_get_user_data(e));
 }
 
 static lv_obj_t *box(lv_obj_t *parent, int x, int y, int w, int h, uint32_t color)
@@ -121,7 +140,7 @@ static void build(void)
 	lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
 
 	/* header: title on the left, the active layout as a pill on the right */
-	head = box(scr, 0, 0, 320, 34, C_HEAD1);
+	head = box(scr, 0, 0, 320, 30, C_HEAD1);
 	title = lv_label_create(head);
 	lv_label_set_text(title, LV_SYMBOL_KEYBOARD "  Keyboard layout");
 	lv_obj_set_style_text_font(title, &lv_font_montserrat_16, 0);
@@ -138,10 +157,17 @@ static void build(void)
 	lv_obj_set_style_pad_ver(pill, 2, 0);
 	lv_obj_align(pill, LV_ALIGN_RIGHT_MID, -8, 0);
 
+	/* result of the last action */
+	status = lv_label_create(scr);
+	lv_label_set_text(status, cur[0] ? "Pick a layout" : "No layout chosen yet");
+	lv_obj_set_style_text_font(status, &lv_font_montserrat_12, 0);
+	lv_obj_set_style_text_color(status, lv_color_hex(C_DIM), 0);
+	lv_obj_set_pos(status, 10, 34);
+
 	/* rows */
 	list = lva_list_create(scr);
-	lv_obj_set_pos(list, 8, 42);
-	lv_obj_set_size(list, 304, 154);
+	lv_obj_set_pos(list, 8, 52);
+	lv_obj_set_size(list, 304, 152);
 	lv_obj_set_style_bg_opa(list, LV_OPA_TRANSP, 0);
 	lv_obj_set_style_border_width(list, 0, 0);
 	lv_obj_set_style_pad_all(list, 0, 0);
@@ -185,20 +211,23 @@ static void build(void)
 		lv_obj_set_style_outline_width(b, 0, 0);
 		lv_obj_set_style_shadow_width(b, 0, 0);
 		lv_obj_add_event_cb(b, picked, LV_EVENT_CLICKED, (void *)(intptr_t)i);
-		lv_obj_add_event_cb(b, lva_key_cb, LV_EVENT_KEY, NULL);
+		lv_obj_add_event_cb(b, km_key, LV_EVENT_KEY, NULL);
 	}
 
-	/* footer: result of the last action, key hints */
-	foot = box(scr, 0, 202, 320, 38, C_BAR2);
-	status = lv_label_create(foot);
-	lv_label_set_text(status, cur[0] ? "Pick a layout" : "No layout chosen yet");
-	lv_obj_set_style_text_color(status, lv_color_hex(C_DIM), 0);
-	lv_obj_align(status, LV_ALIGN_TOP_LEFT, 10, 4);
+	/* softkey bar, as in the other apps: left = Load (Home), right = Exit (Esc) */
+	foot = box(scr, 0, 208, 320, 32, C_BAR1);
+	lv_obj_set_style_bg_grad_color(foot, lv_color_hex(C_BAR2), 0);
+	lv_obj_set_style_bg_grad_dir(foot, LV_GRAD_DIR_VER, 0);
 	hint = lv_label_create(foot);
-	lv_label_set_text(hint, LV_SYMBOL_UP LV_SYMBOL_DOWN " move     OK load     Esc back");
-	lv_obj_set_style_text_color(hint, lv_color_hex(C_DIM), 0);
-	lv_obj_set_style_text_font(hint, &lv_font_montserrat_12, 0);
-	lv_obj_align(hint, LV_ALIGN_BOTTOM_LEFT, 10, -3);
+	lv_label_set_text(hint, "Load");
+	lv_obj_set_style_text_font(hint, &lv_font_montserrat_16, 0);
+	lv_obj_set_style_text_color(hint, lv_color_hex(0xffffff), 0);
+	lv_obj_align(hint, LV_ALIGN_TOP_LEFT, 12, 6);
+	hint = lv_label_create(foot);
+	lv_label_set_text(hint, "Exit");
+	lv_obj_set_style_text_font(hint, &lv_font_montserrat_16, 0);
+	lv_obj_set_style_text_color(hint, lv_color_hex(0xffffff), 0);
+	lv_obj_align(hint, LV_ALIGN_TOP_RIGHT, -12, 6);
 }
 
 int main(int argc, char **argv)

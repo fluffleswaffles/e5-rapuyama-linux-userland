@@ -1,94 +1,115 @@
 #!/usr/bin/env python3
-"""Expand a .fbz recording made by fbrecgui on the E5 (delta-compressed RGB565 frames).
+"""fbz2mp4.py: turn a recording of e5-recorder (.fbz) into an MP4, with its sound.
 
-  fbz2mp4.py rec001.fbz out.mp4            encode with ffmpeg (libx264, yuv420p)
-  fbz2mp4.py --scale 2 rec001.fbz out.mp4  nearest-neighbour upscale x2 (sharper on phones)
-  fbz2mp4.py --raw rec001.fbz out.raw      plain RGB565LE frames, for any other tool
+usage: fbz2mp4.py rec001.fbz [out.mp4] [--audio rec001.wav | --no-audio] [--scale N]
 
-Only the Python standard library is needed (ffmpeg for mp4 output).
-
-File format (little-endian uint32): 32-byte header "FBZ1", width, height, frames,
-real fps x 1000, words per frame, words in the stream, 0. Then, for every frame, records
-"skip, count, <count words>" until the frame has "words per frame" words. skip = words that
-are equal to the previous frame (the first frame is relative to black).
+ - The sound is the recNNN.wav next to the .fbz (e5-recorder writes it when Audio is on);
+   it is found by itself. --audio FILE uses another file, --no-audio leaves it out.
+ - --scale N makes the picture N times bigger (nearest neighbour): small videos play
+   better on phones and in browsers at 640x480.
+Needs python3, numpy and ffmpeg.
 """
-import argparse
-import shutil
+import os
 import struct
 import subprocess
 import sys
 
-
-def read_header(data):
-    if len(data) < 32:
-        sys.exit("file too short")
-    magic, w, h, nframes, fps1000, nw, swords, _ = struct.unpack_from("<4s7I", data, 0)
-    if magic != b"FBZ1":
-        sys.exit("not a .fbz file (bad magic)")
-    if len(data) < 32 + swords * 4:
-        print("warning: file is truncated, decoding what is there", file=sys.stderr)
-    return w, h, nframes, fps1000 / 1000.0, nw, swords
+try:
+    import numpy as np
+except ImportError:
+    sys.exit("fbz2mp4: numpy is needed (pip install numpy)")
 
 
-def frames(data, nframes, nw, swords):
-    stream = memoryview(data)[32:32 + swords * 4]
-    frame = bytearray(nw * 4)
-    off = 0
-    for _ in range(nframes):
+def read_fbz(path):
+    with open(path, "rb") as f:
+        hdr = f.read(32)
+        if len(hdr) < 32 or hdr[:4] != b"FBZ1":
+            sys.exit("fbz2mp4: %s is not an .fbz file" % path)
+        _, w, h, frames, fps1000, nw, sw, _ = struct.unpack("<4sIIIIIII", hdr)
+        data = np.frombuffer(f.read(sw * 4), dtype="<u4")
+    if len(data) < sw:
+        print("fbz2mp4: the file is cut short, using what is there", file=sys.stderr)
+    return w, h, frames, fps1000 / 1000.0, nw, data
+
+
+def frames_of(nw, data, count):
+    """Every frame is a list of records 'skip, count, count words' on top of the one before."""
+    cur = np.zeros(nw, dtype="<u4")        # the first frame is coded against black
+    i, n = 0, len(data)
+    for _ in range(count):
+        if i + 2 > n:
+            return
         pos = 0
-        while pos < nw:
-            skip, cnt = struct.unpack_from("<2I", stream, off)
-            off += 8
+        while pos < nw and i + 2 <= n:
+            skip, cnt = int(data[i]), int(data[i + 1])
+            i += 2
             pos += skip
-            n = cnt * 4
-            frame[pos * 4:pos * 4 + n] = stream[off:off + n]
-            off += n
-            pos += cnt
-        yield bytes(frame)
+            if cnt:
+                cur[pos:pos + cnt] = data[i:i + cnt]
+                i += cnt
+                pos += cnt
+        yield cur.tobytes()
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("input")
-    ap.add_argument("output")
-    ap.add_argument("--raw", action="store_true", help="write raw RGB565LE frames instead of encoding")
-    ap.add_argument("--scale", type=int, default=1, help="integer nearest-neighbour upscale (mp4 only)")
-    ap.add_argument("--crf", type=int, default=20, help="x264 quality, lower is better (default 20)")
-    a = ap.parse_args()
-
-    with open(a.input, "rb") as f:
-        data = f.read()
-    w, h, nframes, fps, nw, swords = read_header(data)
-    print(f"{w}x{h}, {nframes} frames, real rate {fps:.3f} fps, "
-          f"{len(data) / 1048576:.1f} MB (raw would be {nframes * w * h * 2 / 1048576:.0f} MB)")
-
-    if a.raw:
-        with open(a.output, "wb") as out:
-            for fr in frames(data, nframes, nw, swords):
-                out.write(fr)
-        print(f"ffmpeg -f rawvideo -pix_fmt rgb565le -s {w}x{h} -framerate {fps:.3f} -i {a.output} "
-              f"-c:v libx264 -pix_fmt yuv420p out.mp4")
+    args, opts = [], {"audio": None, "no_audio": False, "scale": 1}
+    a = sys.argv[1:]
+    while a:
+        x = a.pop(0)
+        if x == "--audio" and a:
+            opts["audio"] = a.pop(0)
+        elif x == "--no-audio":
+            opts["no_audio"] = True
+        elif x == "--scale" and a:
+            opts["scale"] = max(1, int(a.pop(0)))
+        elif x in ("-h", "--help") or x.startswith("--"):
+            print(__doc__)
+            return
+        else:
+            args.append(x)
+    if not args:
+        print(__doc__)
         return
+    src = args[0]
+    out = args[1] if len(args) > 1 else os.path.splitext(src)[0] + ".mp4"
+    w, h, frames, fps, nw, data = read_fbz(src)
 
-    if not shutil.which("ffmpeg"):
-        sys.exit("ffmpeg not found in PATH (use --raw to get the raw frames)")
+    wav = None
+    if not opts["no_audio"]:
+        wav = opts["audio"] or os.path.splitext(src)[0] + ".wav"
+        if not os.path.exists(wav):
+            if opts["audio"]:
+                sys.exit("fbz2mp4: no such file: %s" % wav)
+            wav = None
+
     cmd = ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb565le",
-           "-s", f"{w}x{h}", "-framerate", f"{fps:.3f}", "-i", "-"]
-    if a.scale > 1:
-        cmd += ["-vf", f"scale=iw*{a.scale}:ih*{a.scale}:flags=neighbor"]
-    cmd += ["-c:v", "libx264", "-crf", str(a.crf), "-pix_fmt", "yuv420p", a.output]
+           "-s", "%dx%d" % (w, h), "-r", "%.3f" % fps, "-i", "-"]
+    if wav:
+        cmd += ["-i", wav]
+    cmd += ["-map", "0:v"] + (["-map", "1:a"] if wav else [])
+    cmd += ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18"]
+    if opts["scale"] > 1:
+        cmd += ["-vf", "scale=iw*%d:ih*%d:flags=neighbor" % (opts["scale"], opts["scale"])]
+    if wav:
+        # the sound starts with the first picture; the shorter one is padded, the longer one
+        # is cut at the end of the video
+        cmd += ["-c:a", "aac", "-b:a", "128k", "-af", "apad", "-shortest"]
+    cmd += ["-movflags", "+faststart", out]
+
     p = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    n = 0
     try:
-        for fr in frames(data, nframes, nw, swords):
+        for fr in frames_of(nw, data, frames):
             p.stdin.write(fr)
+            n += 1
+            if n % 50 == 0:
+                print("\r%d / %d frames" % (n, frames), end="", file=sys.stderr)
+        p.stdin.close()
     except BrokenPipeError:
         pass
-    finally:
-        try:
-            p.stdin.close()
-        except BrokenPipeError:
-            pass
-    sys.exit(p.wait())
+    rc = p.wait()
+    print("\r%d frames, %.2f fps%s -> %s" % (n, fps, ", with sound" if wav else "", out), file=sys.stderr)
+    sys.exit(rc)
 
 
 if __name__ == "__main__":

@@ -27,7 +27,8 @@ export SDL_NOMOUSE=1
 export SDL_FBCON_SHADOW=1
 export SDL_FBCON_SUSPEND=1
 export SDL_FBCON_NOTTY=1
-export ALSA_CONFIG_PATH="$SD/system/share/alsa/alsa.conf"
+# without the card's own ALSA files the config of the image stays in use
+[ -f "$SD/system/share/alsa/alsa.conf" ] && export ALSA_CONFIG_PATH="$SD/system/share/alsa/alsa.conf"
 
 
 vt=$(cat /sys/class/tty/tty0/active 2>/dev/null)

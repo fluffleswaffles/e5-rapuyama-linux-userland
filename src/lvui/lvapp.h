@@ -5,7 +5,7 @@
  * -DTARGET_HEADLESS (development, no window): renders into RAM, driven by the LVA_SCRIPT environment
  *   variable, e.g. LVA_SCRIPT="w200 s:/tmp/a.ppm d d e w300 s:/tmp/b.ppm"
  *   tokens: u d l r (arrows) e (Enter) h (left softkey) x (Esc) b (Backspace) t (Tab) D (Del)
- *           T:text (typed, _ = space) wNNN (wait ms) s:FILE (screenshot, PPM)
+ *           T:text (typed, _ = space) k:N (an LVGL key) wNNN (wait ms) s:FILE (screenshot, PPM)
  * Debug: LVAPP_LOG=/tmp/x.log logs keys, LVAPP_REFRESH=1 redraws everything once a second.
  */
 #ifndef LVAPP_H
@@ -27,7 +27,10 @@
 
 static FILE *lva_logf;
 static volatile sig_atomic_t lva_susp;
+static volatile sig_atomic_t lva_stop;
 static int lva_keymap;                       /* keys through lvkeys.h */
+static int lva_has_touch;
+static void (*lva_on_freeze)(void);          /* before the app stops itself for e5-taskd, which waits 800 ms */
 
 static uint32_t lva_tick(void)
 {
@@ -42,8 +45,10 @@ static uint32_t lva_tick(void)
 static void lva_on_usr1(int sig) { (void)sig; lva_susp = 1; }
 
 #ifdef TARGET_HEADLESS
+#ifndef LVA_W
 #define LVA_W 320
 #define LVA_H 240
+#endif
 static uint16_t lva_fbuf[LVA_W * LVA_H];
 static uint16_t lva_dbuf[LVA_W * LVA_H];
 static struct { uint32_t key; int state; } lva_hq[512];
@@ -122,7 +127,8 @@ static void lva_h_script(void)
 		else if (tok[0] == 'T' && tok[1] == ':') {
 			const char *c;
 			for (c = tok + 2; *c; c++) { lva_h_key(*c == '_' ? ' ' : (uint32_t)(unsigned char)*c); lva_h_run(20); }
-		} else if (tok[0] == 'w') lva_h_run(atoi(tok + 1));
+		} else if (tok[0] == 'k' && tok[1] == ':') { lva_h_key((uint32_t)strtoul(tok + 2, NULL, 0)); lva_h_run(40); }
+		else if (tok[0] == 'w') lva_h_run(atoi(tok + 1));
 		else if (tok[0] == 's' && tok[1] == ':') lva_h_ppm(tok + 2);
 	}
 	exit(0);
@@ -151,6 +157,30 @@ static int lva_find_kbd(char *path, size_t n)
 		if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof bits), bits) >= 0 &&
 		    (bits[KEY_ENTER / 8] & (1 << (KEY_ENTER % 8))) &&
 		    (bits[KEY_UP / 8] & (1 << (KEY_UP % 8)))) {
+			close(fd);
+			return 0;
+		}
+		close(fd);
+	}
+	return -1;
+}
+
+static int lva_find_touch(char *path, size_t n)
+{
+	int i;
+	for (i = 0; i < 32; i++) {
+		unsigned char evbits[EV_MAX / 8 + 1] = { 0 };
+		unsigned char absbits[ABS_MAX / 8 + 1] = { 0 };
+		int fd;
+		snprintf(path, n, "/dev/input/event%d", i);
+		fd = open(path, O_RDONLY | O_NONBLOCK);
+		if (fd < 0)
+			continue;
+		if (ioctl(fd, EVIOCGBIT(0, sizeof evbits), evbits) >= 0 &&
+		    (evbits[EV_ABS / 8] & (1 << (EV_ABS % 8))) &&
+		    ioctl(fd, EVIOCGBIT(EV_ABS, sizeof absbits), absbits) >= 0 &&
+		    ((absbits[ABS_MT_POSITION_X / 8] & (1 << (ABS_MT_POSITION_X % 8))) ||
+		     (absbits[ABS_X / 8] & (1 << (ABS_X % 8))))) {
 			close(fd);
 			return 0;
 		}
@@ -274,6 +304,16 @@ static int lva_init_ex(int argc, char **argv, lv_group_t **group, void (*kbd_rea
 		} else {
 			key = lv_evdev_create(LV_INDEV_TYPE_KEYPAD, kbd);
 		}
+		{
+			static char touch_dev[64];
+			if (lva_find_touch(touch_dev, sizeof touch_dev) == 0) {
+				lv_indev_t *touch = lv_evdev_create(LV_INDEV_TYPE_POINTER, touch_dev);
+				if (touch) {
+					lv_indev_set_display(touch, disp);
+					lva_has_touch = 1;
+				}
+			}
+		}
 	}
 #endif
 	*group = lv_group_create();
@@ -309,9 +349,11 @@ static void lva_loop(void)
 #endif
 	const int refresh = getenv("LVAPP_REFRESH") != NULL;
 	uint32_t last = lva_tick();
-	for (;;) {
+	lva_stop = 0;
+	for (; !lva_stop;) {
 		if (lva_susp) {                       /* e5-taskd froze us: stop, repaint when continued */
 			lva_susp = 0;
+			if (lva_on_freeze) lva_on_freeze();
 			raise(SIGSTOP);
 #if !defined(TARGET_SDL) && !defined(TARGET_HEADLESS)
 			if (lva_keymap)

@@ -45,6 +45,8 @@ static int lvk_caps;
 static struct { uint32_t key; int state; } lvk_q[LVK_Q];
 static int lvk_qh, lvk_qt;
 static uint32_t lvk_last;
+#define LVK_SKIP   0xF0FF   /* from lvk_extra: this event is dropped */
+static uint32_t (*lvk_extra)(int code, int value);  /* an app's own keys by code */
 /* a long press of Shift on its own (no other key meanwhile) = "clipboard mode" in the text boxes */
 #define LVK_SHIFT_LONG_MS 500
 static long long lvk_sh_t;
@@ -272,10 +274,22 @@ static void lvk_poll(void)
 	for (i = 0; i < lvk_n; i++) {
 		while ((n = (int)read(lvk_fd[i], ev, sizeof ev)) > 0) {
 			n /= (int)sizeof ev[0];
-			for (j = 0; j < n; j++)
-				if (ev[j].type == EV_KEY && ev[j].value >= 0 && ev[j].value <= 2 &&
-				    ev[j].code > 0 && ev[j].code < LVK_KEYS)
+			for (j = 0; j < n; j++) {
+				if (ev[j].type != EV_KEY || ev[j].value < 0 || ev[j].value > 2)
+					continue;
+				uint32_t own = lvk_extra ? lvk_extra(ev[j].code, ev[j].value) : 0;
+				if (own) {
+					if (ev[j].value == 1) lvk_sh_arm = lvk_sh_tap = 0;
+					if (ev[j].value && own != LVK_SKIP) lvk_push(own);
+				} else if (ev[j].code > 0 && ev[j].code < LVK_KEYS)
 					lvk_key(ev[j].code, ev[j].value);
+				else if (ev[j].value == 1) {
+					lvk_sh_arm = lvk_sh_tap = 0;
+					if (ev[j].code == KEY_OK) lvk_push(LV_KEY_ENTER);
+					else if (ev[j].code == KEY_MESSENGER) lvk_push(LV_KEY_HOME);
+					else if (ev[j].code == KEY_HANGUP_PHONE) lvk_push(LV_KEY_ESC);
+				}
+			}
 		}
 	}
 }

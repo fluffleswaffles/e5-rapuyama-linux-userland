@@ -3,6 +3,8 @@
 #   make                   everything for the phone: apps, programs, third party
 #   make apps              only our apps and programs
 #   make TARGET=sdl        native build of the apps with SDL2 (needs libsdl2-dev)
+#   make TARGET=rapuyama   ARMv6 hard-float musl build (shared ABI with yamashell + libryui.so.1)
+#   make TARGET=rapuyama ryui   build libryui.so.1 (JM LVGL backend)
 #   make TARGET=e5 NAME    one app only (NAME = its directory)
 #   make LVGL_V=x.y.z      other LVGL version (run "make clean" when switching)
 #   make LVGL=path         LVGL sources elsewhere
@@ -38,19 +40,30 @@ STRIP   := true
 CFLAGS  = -O2 -g -DTARGET_SDL $(shell sdl2-config --cflags)
 LDFLAGS :=
 LIBS    = $(shell sdl2-config --libs) -lm
+else ifeq ($(TARGET),rapuyama)
+SYSROOT ?= $(CURDIR)/../sysroot-alpine
+LD_PATH ?= /usr/bin/arm-linux-gnu-ld
+CC      := clang --target=armv6-alpine-linux-musleabihf -march=armv6kz -mfloat-abi=hard -mfpu=vfp --sysroot=$(SYSROOT) --ld-path=$(LD_PATH) -static-libgcc
+AR      := llvm-ar
+STRIP   := llvm-strip
+CFLAGS  := -Os -fPIC -ffunction-sections -fdata-sections
+LDFLAGS := -Wl,--gc-sections
+LIBS    := -lm
 else
-$(error unknown TARGET '$(TARGET)': use sdl or e5)
+$(error unknown TARGET '$(TARGET)': use sdl, e5, or rapuyama)
 endif
 
 APPS := $(sort $(notdir $(patsubst %/,%,$(dir $(wildcard src/apps/*/*.c)))))
 
-# plain C programs: every src/ directory except apps and lvui
+# plain C programs: every src/ directory except apps, lvui, and ryui
 ifeq ($(TARGET),e5)
-PROGS := $(filter-out apps lvui,$(sort $(notdir $(patsubst %/,%,$(dir $(wildcard src/*/*.c))))))
+PROGS := $(filter-out apps lvui ryui,$(sort $(notdir $(patsubst %/,%,$(dir $(wildcard src/*/*.c))))))
 # SDL is optional: used if it was built into _deps
 SDLCONFIG  ?= $(wildcard _deps/$(HOST)/prefix/bin/sdl-config)
 SDL_CFLAGS := $(if $(SDLCONFIG),$(shell $(SDLCONFIG) --cflags))
 SDL_LIBS   := $(if $(SDLCONFIG),$(shell $(SDLCONFIG) --static-libs))
+else ifeq ($(TARGET),rapuyama)
+PROGS := $(filter-out apps lvui ryui,$(sort $(notdir $(patsubst %/,%,$(dir $(wildcard src/*/*.c))))))
 endif
 
 THIRD := yaft supertux xplore hextris
@@ -144,6 +157,17 @@ sdcard:
 	+$(MAKE) TARGET=e5 HOST=$(HOST) all
 	HOST=$(HOST) scripts/make-sdcard.sh
 .PHONY: sdcard
+
+# the header is yamashell's docs/libryui.h: one source for both backends
+RYUI_API ?= ../../linux/yamashell/docs
+RYUI_LIB := $(OUT)/lib/libryui.so.1
+ryui: $(RYUI_LIB)
+$(RYUI_LIB): src/ryui/libryui_lvgl.c $(wildcard $(UI)/*.h) $(RYUI_API)/libryui.h $(LIB)
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) -I$(RYUI_API) -shared -Wl,-soname,libryui.so.1 -Wl,--gc-sections -Wl,--exclude-libs,ALL -Wl,-z,defs src/ryui/libryui_lvgl.c $(LIB) $(LIBS) -o $@
+	$(STRIP) $@
+	ln -sf libryui.so.1 $(@D)/libryui.so
+.PHONY: ryui
 
 clean:
 	rm -rf build out
